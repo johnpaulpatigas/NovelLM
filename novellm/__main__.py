@@ -14,6 +14,7 @@ from novellm.evaluation.comparison import (
 )
 from novellm.generation.neural_bigram import generate_neural_text
 from novellm.models.bigram import StatisticalBigramModel
+from novellm.tokenizer import ByteTokenizer
 from novellm.training.config import TrainingConfig
 from novellm.training.engine import (
     build_neural_bigram_engine,
@@ -75,8 +76,18 @@ def _config_from_args(args: argparse.Namespace) -> TrainingConfig:
     )
 
 
+def _print_tokenizer_summary(tokenizer: ByteTokenizer) -> None:
+    print("Tokenizer type: {}".format(tokenizer.tokenizer_type))
+    print("Vocabulary size: {}".format(tokenizer.vocab_size))
+    print("Base byte vocabulary size: {}".format(tokenizer.base_vocabulary_size))
+    print("Special tokens:")
+    for special in tokenizer.special_tokens.tokens:
+        print("  {} = {}".format(special.token, special.id))
+    print("Learned BPE merges: 0 (M2.1 implements byte tokens only)")
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="NovelLM character bigram tools.")
+    parser = argparse.ArgumentParser(description="NovelLM language-model and tokenizer tools.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     train_parser = subparsers.add_parser(
@@ -163,8 +174,47 @@ def main() -> int:
     compare_parser.add_argument("--generation-seed", type=int, default=42)
     compare_parser.add_argument("--temperature", type=float, default=1.0)
 
+    subparsers.add_parser(
+        "tokenizer-info",
+        help="Report byte vocabulary size, special-token IDs, and merge count.",
+    )
+
+    tokenizer_encode_parser = subparsers.add_parser(
+        "tokenizer-encode",
+        help="Encode one string as UTF-8 byte token IDs.",
+    )
+    tokenizer_encode_parser.add_argument("text", help="Text to encode exactly as supplied.")
+
+    tokenizer_decode_parser = subparsers.add_parser(
+        "tokenizer-decode",
+        help="Decode UTF-8 byte token IDs back to text.",
+    )
+    tokenizer_decode_parser.add_argument("token_ids", nargs="+", type=int)
+    tokenizer_decode_parser.add_argument(
+        "--include-special",
+        action="store_true",
+        help="Render reserved special-token IDs instead of rejecting them.",
+    )
+
     args = parser.parse_args()
     try:
+        if args.command == "tokenizer-info":
+            _print_tokenizer_summary(ByteTokenizer())
+        elif args.command == "tokenizer-encode":
+            tokenizer = ByteTokenizer()
+            encoded = tokenizer.encode(args.text)
+            _print_tokenizer_summary(tokenizer)
+            print("Text: {!r}".format(args.text))
+            print("Encoded token IDs: {}".format(encoded))
+            print("Decoded text: {!r}".format(tokenizer.decode(encoded)))
+        elif args.command == "tokenizer-decode":
+            tokenizer = ByteTokenizer()
+            decoded = tokenizer.decode(
+                args.token_ids, include_special=args.include_special
+            )
+            _print_tokenizer_summary(tokenizer)
+            print("Token IDs: {}".format(args.token_ids))
+            print("Decoded text: {!r}".format(decoded))
         if args.command in ("train-bigram", "inspect-bigram", "generate-bigram"):
             text, model = _fit_sample(args.smoothing)
         if args.command == "train-bigram":
@@ -288,7 +338,7 @@ def main() -> int:
             print("Statistical sample:\n{}".format(report["generation"]["statistical_bigram"]["text"]))
             print("Neural sample:\n{}".format(report["generation"]["neural_bigram"]["text"]))
             print("Report: {}".format(report_path))
-        else:
+        elif args.command == "generate":
             neural_model, vocabulary, _ = load_neural_bigram_checkpoint(
                 str(args.checkpoint), device=args.device
             )
