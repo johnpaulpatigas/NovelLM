@@ -432,3 +432,15 @@ Each processed book records its schema version, stable hash-derived book ID, sou
 ### Tests and limitations
 
 Synthetic EPUB 2 and EPUB 3 fixtures are generated in tests from original prose; no published book text is used. The M2.2 tests cover split chapter documents, navigation-document EPUBs, structural-page exclusion, metadata, validation, statistics, manifest generation, safe replacement, and CLI exit codes. All M2.1 tokenizer code and behavior remain unchanged.
+
+
+## Byte-Level BPE Tokenizer Training (M2.3)
+
+NovelLM supports deterministic byte-level BPE merge learning on top of the M2.1 UTF-8 byte vocabulary and M2.2 processed literary corpus:
+
+```bash
+python -m novellm tokenizer-train-bpe --vocab-size 512
+python -m novellm tokenizer-evaluate-bpe
+```
+
+See [docs/tokenizer.md](docs/tokenizer.md) for the BPE algorithm, boundary preservation, serialization format, and evaluation metrics.

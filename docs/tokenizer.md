@@ -318,3 +318,42 @@ Tokenization changes the economics of later milestones:
 - The fixtures are small synthetic test passages, not a literary benchmark.
 - The tokenizer cannot fix inconsistent source formatting and intentionally
   does not try.
+
+
+## M2.3: Byte-Level BPE Merge Learning
+
+NovelLM extends the M2.1 UTF-8 byte tokenizer with deterministic frequency-based Byte Pair Encoding (BPE) merge learning (`novellm.tokenizer.bpe`, `novellm.tokenizer.bpe_trainer`, `novellm.tokenizer.evaluation`).
+
+### Why BPE?
+
+BPE is a compression and vocabulary-learning component, not a language model. By merging frequent adjacent byte/token pairs into larger subword tokens, BPE reduces token sequence lengths and increases bytes per token, allowing future sequence models to fit more literary context into a fixed context window.
+
+### Algorithm & Tie-Breaking
+
+- **Base representation**: UTF-8 bytes (`0`–`255`) with reserved special tokens (`256`–`259`).
+- **Paragraph-independent training**: Each paragraph from the M2.2 processed corpus is encoded independently. Merges never cross paragraph, chapter, or book boundaries.
+- **Pair selection**: At each step, the most frequent eligible pair with count `>= min_frequency` is selected. Ties are broken deterministically by lexicographic `(left_id, right_id)` order.
+- **ID assignment**: The first learned merge receives ID `260` (immediately after the 4 special tokens), and each subsequent merge receives `260 + rank`.
+- **Encoding & decoding**: `BPETokenizer.encode(text)` converts text to UTF-8 bytes and applies learned merges in trained rank order. `BPETokenizer.decode(token_ids)` reconstructs the exact original UTF-8 bytes.
+
+### Serialization (Format Version 2)
+
+- `FORMAT_VERSION = 1` (`tokenizer_type = "byte"`) remains backward-compatible for byte-only tokenizers.
+- `FORMAT_VERSION = 2` (`tokenizer_type = "bpe"`) stores ordered `merges`, `target_vocab_size`, `training_config`, `corpus_provenance`, `training_stats`, and SHA-256 `integrity`.
+
+### CLI Commands
+
+```bash
+python -m novellm tokenizer-train-bpe --vocab-size 512
+python -m novellm tokenizer-train-bpe --vocab-size 1024
+python -m novellm tokenizer-train-bpe --vocab-size 2048
+python -m novellm tokenizer-train-bpe --vocab-size 4096
+python -m novellm tokenizer-evaluate-bpe
+```
+
+Trained tokenizers and reports are saved outside the Git repository under `~/Developer/NovelLM-Corpus/tokenizers/` and `~/Developer/NovelLM-Corpus/reports/`.
+
+### Known Limitations
+
+- `BPETokenizer.encode` applies merges by scanning for the lowest-rank pair per merge step, which is exact but not yet cached for multi-megabyte single-string inputs.
+- BPE does not learn grammar, plot structure, or narrative consistency; it only learns subword frequency compression.
