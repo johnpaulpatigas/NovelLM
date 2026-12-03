@@ -16,6 +16,8 @@ ENV/
 # Training data and generated artifacts
 corpus/raw/**
 corpus/processed/**
+corpus/metadata/**
+corpus/reports/**
 corpus/splits/**
 corpus/statistics/**
 checkpoints/**
@@ -25,6 +27,10 @@ evaluation/reports/**
 *.pth
 *.ckpt
 *.safetensors
+
+# EPUB sources and the external corpus workspace never belong in Git
+*.epub
+NovelLM-Corpus/
 
 # Preserve directory structure when empty
 !corpus/raw/.gitkeep
