@@ -1,0 +1,42 @@
+# NovelLM
+
+NovelLM is an educational project to build a language model from random initialization, with the long-term goal of generating original English novels. It will use a custom tokenizer, decoder-only Transformer, training pipeline, and evaluation tools. It will not use pretrained models, pretrained weights, external LLM APIs, or Hugging Face Transformers as a model implementation.
+
+## Current milestone: M0
+
+M0 verifies the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. **M0 does not contain a language model.** The miniature network is only a hardware and training-pipeline smoke test.
+
+## Hardware and software
+
+- Python 3.9 or newer; Python 3.9.6 is the version used to select the pinned dependencies.
+- PyTorch 2.6.0 and pytest 8.3.5 (see `requirements.txt`).
+- Apple Silicon and macOS 12.3 or newer for MPS. CPU-only operation is supported for development and tests.
+- An M1 Mac with 8 GB unified memory can run M0 checks. Later training workloads will need carefully sized batches and context lengths.
+
+MPS support depends on both the macOS version and the installed PyTorch build. Some PyTorch operators and features may not be implemented or may behave differently on MPS than CPU. The verification scripts report MPS failures directly and never substitute CPU execution for an MPS check. For unsupported operations, consult the PyTorch MPS documentation and consider a deliberate CPU run.
+
+## Setup
+
+From the project root, create and activate a local virtual environment:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+Use an Apple Silicon Python build to get the native arm64 PyTorch wheel and MPS support. The project keeps dependencies minimal: PyTorch for tensor/training operations and pytest for tests.
+
+## Verification
+
+```sh
+python -m scripts.check_environment
+python -m scripts.test_training
+python -m pytest
+python -m compileall -q scripts tests
+```
+
+The environment check reports Python, PyTorch, platform, architecture, MPS build/availability, CPU tensor operations, and a separate MPS matrix-multiply/loss/backward/gradient/synchronization result. The training smoke test explicitly selects MPS when it is available and otherwise uses CPU, and reports the selected device.
+
+No datasets, books, model weights, or virtual environment are required or committed for M0. The corpus, checkpoints, and experiment directories are reserved for future milestones.

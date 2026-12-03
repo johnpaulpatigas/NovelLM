@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+
+# Local environment and editor files
+.DS_Store
+.env
+.idea/
+.vscode/
+
+# Training data and generated artifacts
+corpus/raw/**
+corpus/processed/**
+corpus/splits/**
+corpus/statistics/**
+checkpoints/**
+experiments/**
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Preserve directory structure when empty
+!corpus/raw/.gitkeep
+!corpus/processed/.gitkeep
+!corpus/splits/.gitkeep
+!corpus/statistics/.gitkeep
+!checkpoints/.gitkeep
+!experiments/.gitkeep
