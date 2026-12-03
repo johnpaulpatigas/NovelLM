@@ -2,9 +2,9 @@
 
 NovelLM is an educational project to build a language model from random initialization, with the long-term goal of generating original English novels. It will use a custom tokenizer, decoder-only Transformer, training pipeline, and evaluation tools. It will not use pretrained models, pretrained weights, external LLM APIs, or Hugging Face Transformers as a model implementation.
 
-## Current milestone: M2.1 — English literary byte tokenizer foundations
+## Current milestone: M2.2 — local EPUB corpus preparation
 
-M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 added a neural character bigram with a 64-dimensional embedding and a linear output projection. M1.4 added deterministic splitting, mini-batch optimization, validation, scheduling, and checkpoint resume. M1.5 added a shared-data evaluation framework, JSON reports, and an honest comparison of the two bigram baselines. Both bigrams use only one character of context. There is no Transformer or longer-context model.
+M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 added a neural character bigram with a 64-dimensional embedding and a linear output projection. M1.4 added deterministic splitting, mini-batch optimization, validation, scheduling, and checkpoint resume. M1.5 added a shared-data evaluation framework, JSON reports, and an honest comparison of the two bigram baselines. M2.1 added the English literary byte-tokenizer foundation. M2.2 adds local EPUB ingestion, structure-preserving extraction, validation, statistics, and an external corpus workflow. Both bigrams use only one character of context. There is no Transformer or longer-context model.
 
 M2.1 establishes the tokenizer foundation for the future BPE tokenizer. It provides a complete UTF-8 byte tokenizer, all 256 byte values as stable base tokens, four reserved special tokens, deterministic token/ID mappings, versioned JSON serialization with integrity validation, original synthetic literary fixtures, and inspection commands. Encoding and decoding preserve English text exactly, including curly quotation marks, typographic apostrophes, em dashes, ellipses, whitespace, and paragraph boundaries. **M2.1 does not learn or apply BPE merges**, does not add subword compression, and does not change the M1 character models. The tokenizer design is documented in [`docs/tokenizer.md`](docs/tokenizer.md).
 
@@ -362,7 +362,7 @@ M2.1 introduces `novellm/tokenizer/` with a byte-level foundation for the future
 
 - IDs `0`-`255` are the 256 UTF-8 byte values. Byte value `b` always maps to ID `b`.
 - IDs `256`-`259` are reserved special tokens: `<|pad|>`, `<|bos|>`, `<|eos|>`, and `<|sep|>`.
-- IDs `260` onward are reserved for learned BPE merge tokens in M2.2.
+- IDs `260` onward are reserved for learned BPE merge tokens in a later tokenizer milestone.
 - The M2.1 vocabulary size is 260: 256 base byte tokens plus 4 special tokens.
 - There is no `<|unk|>` token because byte-level encoding represents every valid UTF-8 string. No special token is added without a defined future use.
 
@@ -393,4 +393,42 @@ python -m novellm tokenizer-decode 257 --include-special
 
 ### What M2.1 does not do
 
-M2.1 does not implement BPE merge learning, subword tokenization, a Transformer, or any change to the M1 bigram models. Byte sequences are therefore longer than future learned-token sequences and are not yet optimized for Transformer training throughput or context-window efficiency. M2.2 will add deterministic BPE merge learning and measure the resulting vocabulary size and sequence-length changes on literary text.
+M2.1 does not implement BPE merge learning, subword tokenization, a Transformer, or any change to the M1 bigram models. Byte sequences are therefore longer than future learned-token sequences and are not yet optimized for Transformer training throughput or context-window efficiency. A later tokenizer milestone will add deterministic BPE merge learning and measure the resulting vocabulary size and sequence-length changes on literary text.
+
+## M2.2: Local EPUB corpus preparation
+
+M2.2 adds `novellm/corpus/` for local EPUB ingestion. It reads the two user-provided books from `~/Developer/NovelLM-Corpus/raw/`, preserves chapter and paragraph structure, validates the result, and writes versioned JSON to the external corpus directory. No raw or processed novel text, manifest, or report is committed. The full workflow and schema are documented in [`docs/corpus.md`](docs/corpus.md).
+
+### External workspace
+
+```text
+~/Developer/NovelLM-Corpus/
+  raw/                 original .epub files, opened read-only
+  processed/           one versioned JSON file per book
+  metadata/books.json  corpus manifest
+  reports/             validation and statistics reports
+```
+
+Override the location with `--corpus-dir PATH` or `NOVELLM_CORPUS_DIR`. The repository `.gitignore` excludes `*.epub` and `NovelLM-Corpus/`.
+
+### Commands
+
+```sh
+python -m novellm corpus inspect
+python -m novellm corpus extract --rights-declaration "User-declared original work."
+python -m novellm corpus validate
+python -m novellm corpus stats
+python -m novellm corpus list
+```
+
+`inspect` reports EPUB metadata and structure without writing text. `extract` writes processed books atomically and refreshes the manifest. `validate` checks schema, content, source SHA-256 values, and manifest consistency. `stats` computes deterministic corpus statistics. `list` prints manifest entries. Warnings do not cause a nonzero exit; processing and validation errors return `1`, and invalid arguments return `2`.
+
+### Preservation and safety
+
+The extractor uses `EbookLib` for the EPUB container, spine, metadata, and TOC, and BeautifulSoup with `lxml` for XHTML text. It combines EPUB 2 heading-only chapter files with their following content, excludes cover/title/copyright/navigation/dedication/acknowledgments/back-matter pages, keeps prologues, epilogues, and titled literary front matter, preserves paragraph order and `<br>` line breaks, and records scene-break positions. It does not sentence-split, correct spelling, normalize case, rewrite punctuation, or perform BPE or model training.
+
+Each processed book records its schema version, stable hash-derived book ID, source filename and SHA-256, metadata, provenance, chapters, paragraphs, extraction report, validation, statistics, and processing configuration. Writes are atomic. Extraction refuses to overwrite an unreadable or hash-mismatched processed file unless `--force` is supplied.
+
+### Tests and limitations
+
+Synthetic EPUB 2 and EPUB 3 fixtures are generated in tests from original prose; no published book text is used. The M2.2 tests cover split chapter documents, navigation-document EPUBs, structural-page exclusion, metadata, validation, statistics, manifest generation, safe replacement, and CLI exit codes. All M2.1 tokenizer code and behavior remain unchanged.
