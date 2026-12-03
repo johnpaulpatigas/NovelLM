@@ -357,3 +357,7 @@ Trained tokenizers and reports are saved outside the Git repository under `~/Dev
 
 - `BPETokenizer.encode` applies merges by scanning for the lowest-rank pair per merge step, which is exact but not yet cached for multi-megabyte single-string inputs.
 - BPE does not learn grammar, plot structure, or narrative consistency; it only learns subword frequency compression.
+
+## M2.4 Held-Out Evaluation & Default Selection
+
+Book-level two-way held-out evaluation (`python -m novellm tokenizer-evaluate-heldout`) and long-input benchmarking (`python -m novellm tokenizer-benchmark`) are documented in [docs/tokenizer-evaluation.md](docs/tokenizer-evaluation.md). Based on held-out compression (3.25x–3.30x), learned-vocabulary utilization (93.3%–96.1%), and memory fit on MacBook Air M1 (8 GB), **BPE-2048** is selected as the default tokenizer for M3.
