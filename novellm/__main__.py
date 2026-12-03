@@ -1,10 +1,20 @@
 """Command-line interface for the educational NovelLM project."""
 
 import argparse
+from dataclasses import replace
+from pathlib import Path
 
 from novellm.data.corpus import load_sample_corpus
+from novellm.data.splits import prepare_character_data
 from novellm.data.vocabulary import CharacterVocabulary
+from novellm.generation.neural_bigram import generate_neural_text
 from novellm.models.bigram import StatisticalBigramModel
+from novellm.training.config import TrainingConfig
+from novellm.training.engine import (
+    build_neural_bigram_engine,
+    load_neural_bigram_checkpoint,
+    read_checkpoint,
+)
 
 
 def _fit_sample(smoothing: float) -> tuple[str, StatisticalBigramModel]:
@@ -12,10 +22,47 @@ def _fit_sample(smoothing: float) -> tuple[str, StatisticalBigramModel]:
     return text, StatisticalBigramModel(smoothing=smoothing).fit(text)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="M1 statistical character bigram tools (CPU only)."
+def _sample_documents() -> tuple[str, ...]:
+    """Keep the bundled sample's paragraph boundaries as document boundaries."""
+    return tuple(paragraph for paragraph in load_sample_corpus().split("\n\n") if paragraph)
+
+
+def _add_training_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--steps", type=int, default=500)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", "--learning-rate", type=float, default=0.01)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--validation-interval", type=int, default=25)
+    parser.add_argument("--eval-batches", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--device", choices=("auto", "cpu", "mps"), default="auto")
+    parser.add_argument("--scheduler", choices=("cosine", "none"), default="cosine")
+    parser.add_argument("--scheduler-steps", type=int, default=None)
+    parser.add_argument("--validation-fraction", type=float, default=0.1)
+    parser.add_argument("--checkpoint-dir", type=Path, default=Path("checkpoints"))
+    parser.add_argument("--checkpoint-interval", type=int, default=100)
+
+
+def _config_from_args(args: argparse.Namespace) -> TrainingConfig:
+    return TrainingConfig(
+        steps=args.steps,
+        batch_size=args.batch_size,
+        learning_rate=args.lr,
+        weight_decay=args.weight_decay,
+        validation_interval=args.validation_interval,
+        evaluation_batch_count=args.eval_batches,
+        seed=args.seed,
+        device=args.device,
+        scheduler=None if args.scheduler == "none" else args.scheduler,
+        scheduler_steps=args.scheduler_steps,
+        validation_fraction=args.validation_fraction,
+        checkpoint_dir=args.checkpoint_dir,
+        checkpoint_interval=args.checkpoint_interval,
     )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="NovelLM character bigram tools.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     train_parser = subparsers.add_parser(
@@ -39,9 +86,43 @@ def main() -> int:
     generate_parser.add_argument("--temperature", type=float, default=1.0)
     generate_parser.add_argument("--smoothing", type=float, default=0.0)
 
+    prepare_parser = subparsers.add_parser(
+        "prepare-data", help="Split the bundled corpus and report pair counts."
+    )
+    prepare_parser.add_argument("--validation-fraction", type=float, default=0.1)
+    prepare_parser.add_argument("--seed", type=int, default=17)
+
+    train_parser = subparsers.add_parser("train", help="Train the neural bigram.")
+    _add_training_arguments(train_parser)
+
+    evaluate_parser = subparsers.add_parser(
+        "evaluate", help="Evaluate a saved neural checkpoint on validation text."
+    )
+    evaluate_parser.add_argument("--checkpoint", type=Path, required=True)
+    evaluate_parser.add_argument("--device", choices=("auto", "cpu", "mps"), default="auto")
+    evaluate_parser.add_argument("--eval-batches", type=int, default=None)
+
+    resume_parser = subparsers.add_parser(
+        "resume", help="Resume neural bigram training from a checkpoint."
+    )
+    resume_parser.add_argument("--checkpoint", type=Path, required=True)
+    resume_parser.add_argument("--steps", type=int, default=500, help="Additional update steps.")
+    resume_parser.add_argument("--device", choices=("auto", "cpu", "mps"), default=None)
+
+    neural_generate_parser = subparsers.add_parser(
+        "generate", help="Generate text from a saved neural checkpoint."
+    )
+    neural_generate_parser.add_argument("--checkpoint", type=Path, required=True)
+    neural_generate_parser.add_argument("--start", required=True)
+    neural_generate_parser.add_argument("--length", type=int, default=200)
+    neural_generate_parser.add_argument("--temperature", type=float, default=1.0)
+    neural_generate_parser.add_argument("--seed", type=int, default=42)
+    neural_generate_parser.add_argument("--device", choices=("auto", "cpu", "mps"), default="auto")
+
     args = parser.parse_args()
     try:
-        text, model = _fit_sample(args.smoothing)
+        if args.command in ("train-bigram", "inspect-bigram", "generate-bigram"):
+            text, model = _fit_sample(args.smoothing)
         if args.command == "train-bigram":
             vocabulary = CharacterVocabulary.from_text(text)
             print("Fitted statistical bigram model on sample corpus.")
@@ -60,7 +141,7 @@ def main() -> int:
             for character, value in zip(model.vocabulary.characters, values):
                 if value:
                     print("  {!r}: {}".format(character, value))
-        else:
+        elif args.command == "generate-bigram":
             print(
                 model.generate(
                     start_character=args.start,
@@ -69,7 +150,90 @@ def main() -> int:
                     temperature=args.temperature,
                 )
             )
-    except (TypeError, ValueError, RuntimeError) as exc:
+        elif args.command == "prepare-data":
+            data = prepare_character_data(
+                _sample_documents(),
+                validation_fraction=args.validation_fraction,
+                seed=args.seed,
+            )
+            print("Sample corpus characters: {}".format(len(load_sample_corpus())))
+            print("Vocabulary size: {}".format(data.vocabulary.size))
+            print("Training documents: {}".format(len(data.train_documents)))
+            print("Validation documents: {}".format(len(data.validation_documents)))
+            print("Training pairs: {}".format(data.train_inputs.numel()))
+            print("Validation pairs: {}".format(data.validation_inputs.numel()))
+        elif args.command == "train":
+            config = _config_from_args(args)
+            data = prepare_character_data(
+                _sample_documents(), config.validation_fraction, config.seed
+            )
+            engine = build_neural_bigram_engine(data, config)
+            initial_loss = engine.training_loss()
+            history = engine.train()
+            print("Device: {}".format(engine.device))
+            print("Vocabulary: {}".format(data.vocabulary.size))
+            print("Training pairs: {}".format(data.train_inputs.numel()))
+            print("Validation pairs: {}".format(data.validation_inputs.numel()))
+            print("Initial training loss: {:.6f}".format(initial_loss))
+            print("Final training loss: {:.6f}".format(engine.training_loss()))
+            print("Final validation loss: {:.6f}".format(engine.evaluate()))
+            print("Learning rate: {:.8g}".format(engine.optimizer.param_groups[0]["lr"]))
+            print("Checkpoint: {}".format(config.checkpoint_dir / "latest.pt"))
+            print("Recorded steps: {}".format(len(history)))
+        elif args.command in ("evaluate", "resume"):
+            payload = read_checkpoint(str(args.checkpoint))
+            config = TrainingConfig.from_dict(payload["training_config"])
+            if args.command == "resume":
+                config = replace(
+                    config,
+                    steps=args.steps,
+                    device=args.device or config.device,
+                )
+            else:
+                config = replace(
+                    config,
+                    device=args.device,
+                    evaluation_batch_count=args.eval_batches
+                    if args.eval_batches is not None
+                    else config.evaluation_batch_count,
+                )
+            data = prepare_character_data(
+                _sample_documents(), config.validation_fraction, config.seed
+            )
+            engine = build_neural_bigram_engine(data, config)
+            engine.load_checkpoint(str(args.checkpoint))
+            if args.command == "evaluate":
+                print("Validation loss: {:.6f}".format(engine.evaluate()))
+                evaluation_limit = config.evaluation_batch_count
+                evaluated_examples = data.validation_inputs.numel()
+                if evaluation_limit is not None:
+                    evaluated_examples = min(
+                        evaluated_examples, evaluation_limit * config.batch_size
+                    )
+                print("Validation examples evaluated: {}".format(evaluated_examples))
+            else:
+                initial_step = engine.global_step
+                history = engine.train(steps=args.steps)
+                print("Resumed from step {} to step {}.".format(initial_step, engine.global_step))
+                print("Final training loss: {:.6f}".format(engine.training_loss()))
+                print("Final validation loss: {:.6f}".format(engine.evaluate()))
+                print("Checkpoint: {}".format(config.checkpoint_dir / "latest.pt"))
+                print("Additional recorded steps: {}".format(len(history)))
+        else:
+            neural_model, vocabulary, _ = load_neural_bigram_checkpoint(
+                str(args.checkpoint), device=args.device
+            )
+            print(
+                generate_neural_text(
+                    neural_model,
+                    vocabulary,
+                    start_character=args.start,
+                    length=args.length,
+                    temperature=args.temperature,
+                    seed=args.seed,
+                )
+            )
+    except (TypeError, ValueError, RuntimeError, FloatingPointError) as exc:
         parser.error(str(exc))
     return 0
 

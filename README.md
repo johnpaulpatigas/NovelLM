@@ -2,9 +2,9 @@
 
 NovelLM is an educational project to build a language model from random initialization, with the long-term goal of generating original English novels. It will use a custom tokenizer, decoder-only Transformer, training pipeline, and evaluation tools. It will not use pretrained models, pretrained weights, external LLM APIs, or Hugging Face Transformers as a model implementation.
 
-## Current milestone: M1.3 — neural character bigram
+## Current milestone: M1.4 — neural bigram training engine
 
-M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 adds a neural character bigram with a 64-dimensional embedding and a linear output projection. Both bigrams use only one character of context. There is no Transformer or longer-context model.
+M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 added a neural character bigram with a 64-dimensional embedding and a linear output projection. M1.4 adds deterministic splitting, mini-batch optimization, validation, scheduling, and checkpoint resume. Both bigrams use only one character of context. There is no Transformer or longer-context model.
 
 ## Hardware and software
 
@@ -138,3 +138,49 @@ And hira Mited ile appt tir n, whegocranole nd den so t thendetcaven meved tos h
 ```
 
 This run used CPU. MPS was unavailable in that execution environment, so MPS training and generation were not run. The automated MPS tests are conditional and were skipped there.
+
+## M1.4: Reusable training engine
+
+### Splitting and batches
+
+The sample corpus is divided into its three paragraphs, then whole paragraphs are shuffled with a local seeded Python random generator and assigned to training or validation. With multiple source documents, no document is divided and no pairs cross document boundaries. If only one continuous document is provided, it is split at one character boundary before pairs are created; the pair crossing that boundary is omitted. Both splits must contain at least one pair.
+
+The character vocabulary is constructed from the split text so every character has an ID in both sets. This uses the full character inventory, but no next-character pair is shared across the split. Training pairs are shuffled by a dedicated CPU `torch.Generator`; each batch slices the current permutation and retains a final short batch instead of dropping examples. A new permutation starts at the next epoch.
+
+### Training, validation, and scheduling
+
+`TrainingConfig` controls steps, batch size, learning rate, AdamW weight decay, validation interval, evaluation batch limit, seed, device, validation fraction, checkpoint path, and save interval. Cosine annealing is enabled by default and uses the configured scheduler duration. Set `--scheduler none` to disable it.
+
+Each update uses one mini-batch. Validation runs in evaluation mode with gradients disabled, averages loss weighted by the number of examples, and restores the model's prior mode. Validation does not update parameters. History records each step's training loss, learning rate, elapsed time, and validation loss when evaluated. Validation loss measures prediction error on held-out characters; it does not measure literary quality.
+
+### Checkpoints and reproducibility
+
+Checkpoints are written locally under `checkpoints/latest.pt` by default, a directory ignored by Git. They include model and optimizer state, optional scheduler state, ordered vocabulary, architecture and training configuration, global step, loss history, Python and PyTorch RNG state, the shuffled-batch sampler permutation and generator state, the source-split fingerprint, PyTorch version, and device. Checkpoints are written atomically and loaded with PyTorch's restricted `weights_only` loader. Loading validates vocabulary, source documents, model dimensions, sampler, and core training settings before resuming.
+
+Python, CPU PyTorch, and available MPS RNGs are seeded. Batch shuffling has a separate saved generator. On CPU, identical data, seed, and configuration reproduce losses in the tests; resuming from a checkpoint matches uninterrupted training for the tested run. MPS kernels or backend operations may remain nondeterministic across hardware or software versions, so exact MPS reproducibility is not guaranteed.
+
+### Commands
+
+```sh
+python -m novellm prepare-data --validation-fraction 0.1 --seed 17
+python -m novellm train --steps 500 --scheduler-steps 1000 --batch-size 32 --device auto
+python -m novellm evaluate --checkpoint checkpoints/latest.pt
+python -m novellm resume --checkpoint checkpoints/latest.pt --steps 500
+python -m novellm generate --checkpoint checkpoints/latest.pt --start "T" --length 500
+```
+
+All commands use the bundled synthetic sample paragraphs. `prepare-data` reports split sizes; it does not write a separate dataset file. `resume --steps N` performs N additional updates using the checkpoint's saved optimizer, scheduler, sampler, and random states. `generate` uses the checkpoint's embedded vocabulary.
+
+### M1.4 CPU verification experiment
+
+The executed experiment used Python 3.11.18 and PyTorch 2.6.0 on CPU. Its configuration was 20 initial steps followed by 5 resumed steps, batch size 16, learning rate 0.02, weight decay 0.01, validation every 5 steps, seed 17, validation fraction 0.2, cosine scheduler duration 30, and checkpoint saves every 10 steps. The three paragraphs produced 348 training pairs and 156 validation pairs from the 511-character corpus and 35-character vocabulary.
+
+Initial training loss was `3.715103`; after 20 steps it was `2.434697`, with validation loss `2.738249`. The scheduler changed the learning rate from `0.02` to `0.005` at step 20. The checkpoint loaded successfully and resumed through step 25; the learning rate then was approximately `0.001339746`, training loss `2.392010`, and validation loss `2.709084`.
+
+The resumed model generated this 80-character sample with seed 42, start `h`, and temperature 1.0:
+
+```text
+heogISa cfd sso t. an thed atte t "he  clyk hedcbibsthe te ssthed tsatoc gvRte n
+```
+
+This experiment ran on CPU. The same 20-step configuration also ran on Apple MPS in the current environment: initial training loss `3.715103`, final training loss `2.434697`, and validation loss `2.738249`, all finite. MPS and CPU losses can differ in the last digits because their kernels differ. The full automated suite reported **105 passed, 5 skipped**; the five skips are tests that run only when MPS is unavailable. Exact MPS reproducibility across hardware or software versions is still not guaranteed.
