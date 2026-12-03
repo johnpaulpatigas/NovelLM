@@ -47,15 +47,26 @@ class StatisticalBigramModel:
             raise ValueError("Cannot fit a bigram model on an empty corpus.")
         return documents
 
-    def fit(self, corpus: CorpusInput) -> "StatisticalBigramModel":
+    def fit(
+        self,
+        corpus: CorpusInput,
+        vocabulary: Optional[CharacterVocabulary] = None,
+    ) -> "StatisticalBigramModel":
         """Count adjacent characters, keeping each supplied document separate.
 
         Paragraph separators in a string are ordinary characters and their
         actual adjacent transitions are counted. When an iterable is supplied,
         each string is a separate document and no transition crosses its edge.
+
+        An optional vocabulary can be supplied so evaluation uses exactly the
+        same character-to-ID mapping as another model. Only the supplied corpus
+        contributes transition counts; the vocabulary itself carries no counts.
         """
         documents = self._documents(corpus)
-        vocabulary = CharacterVocabulary.from_text("".join(documents))
+        if vocabulary is None:
+            vocabulary = CharacterVocabulary.from_text("".join(documents))
+        elif not isinstance(vocabulary, CharacterVocabulary):
+            raise TypeError("Vocabulary must be a CharacterVocabulary instance.")
         size = vocabulary.size
         counts = [[0 for _ in range(size)] for _ in range(size)]
         for document in documents:

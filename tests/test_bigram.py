@@ -63,6 +63,30 @@ def test_separate_documents_do_not_get_boundary_transitions() -> None:
     assert model.transition_counts[ids["b"]][ids["c"]] == 0
 
 
+def test_supplied_vocabulary_is_preserved_and_receives_no_counts() -> None:
+    from novellm.data.vocabulary import CharacterVocabulary
+
+    vocabulary = CharacterVocabulary.from_text("abcd")
+    model = StatisticalBigramModel(smoothing=1.0).fit(["ab"], vocabulary=vocabulary)
+    assert model.vocabulary is vocabulary
+    assert model.transition_counts == (
+        (0, 1, 0, 0),
+        (0, 0, 0, 0),
+        (0, 0, 0, 0),
+        (0, 0, 0, 0),
+    )
+    assert model.probabilities_for("c") == pytest.approx((0.25, 0.25, 0.25, 0.25))
+
+
+def test_supplied_vocabulary_must_cover_training_text() -> None:
+    from novellm.data.vocabulary import CharacterVocabulary
+
+    with pytest.raises(ValueError, match="outside the vocabulary"):
+        StatisticalBigramModel().fit(["ab"], vocabulary=CharacterVocabulary.from_text("a"))
+    with pytest.raises(TypeError, match="CharacterVocabulary"):
+        StatisticalBigramModel().fit(["ab"], vocabulary=object())  # type: ignore[arg-type]
+
+
 def test_probabilities_match_conditional_transition_frequencies() -> None:
     model = StatisticalBigramModel().fit("abac")
     vocabulary = model.vocabulary
