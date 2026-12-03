@@ -7,6 +7,18 @@ from pathlib import Path
 from novellm.data.corpus import load_corpus, load_sample_corpus
 from novellm.data.splits import prepare_character_data
 from novellm.data.vocabulary import CharacterVocabulary
+from novellm.corpus import (
+    STATISTICS_REPORT_FILENAME,
+    VALIDATION_REPORT_FILENAME,
+    default_corpus_dir,
+    inspect_corpus,
+    load_manifest,
+    process_corpus,
+    run_statistics,
+    run_validation,
+    write_report,
+)
+from novellm.corpus.models import count_severity
 from novellm.evaluation.comparison import (
     run_bigram_comparison,
     summarize_report,
@@ -84,6 +96,136 @@ def _print_tokenizer_summary(tokenizer: ByteTokenizer) -> None:
     for special in tokenizer.special_tokens.tokens:
         print("  {} = {}".format(special.token, special.id))
     print("Learned BPE merges: 0 (M2.1 implements byte tokens only)")
+
+
+def _add_corpus_directory_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--corpus-dir",
+        type=Path,
+        default=None,
+        help="External corpus workspace; defaults to ~/Developer/NovelLM-Corpus.",
+    )
+
+
+def _print_corpus_inspection(report: dict) -> None:
+    print("Raw EPUB files: {}".format(report["raw_file_count"]))
+    for book in report["books"]:
+        if book.get("status") == "error":
+            print("  {}: ERROR {}".format(book.get("filename"), book.get("error")))
+            continue
+        metadata = book.get("metadata", {})
+        authors = ", ".join(metadata.get("authors", [])) or "unknown author"
+        print(
+            "  {}: {!r} by {} (EPUB {}, {} spine documents, {} TOC entries, {} bytes)".format(
+                book.get("filename"),
+                metadata.get("title"),
+                authors,
+                book.get("epub_version"),
+                book.get("spine_document_count"),
+                book.get("toc_entry_count"),
+                book.get("size_bytes"),
+            )
+        )
+        print("    sha256: {}".format(book.get("sha256")))
+        for issue in book.get("issues", []):
+            print("    {} [{}] {}".format(issue["severity"], issue["code"], issue["message"]))
+
+
+def _print_extraction_result(result: dict, manifest: dict) -> None:
+    entries = {entry.get("book_id"): entry for entry in manifest.get("books", [])}
+    for outcome in result["outcomes"]:
+        status = outcome["status"]
+        if status == "failed":
+            print("FAILED {}: {}".format(outcome.get("source"), outcome.get("error")))
+            continue
+        entry = entries.get(outcome.get("book_id"), {})
+        print(
+            "{} {}: {!r} — {} chapters, {} paragraphs, {} words".format(
+                status.upper(),
+                outcome.get("book_id"),
+                entry.get("title"),
+                entry.get("chapter_count"),
+                entry.get("paragraph_count"),
+                entry.get("word_count"),
+            )
+        )
+        if entry.get("extraction_status"):
+            print(
+                "  extraction: {}; validation: {}".format(
+                    entry.get("extraction_status"), entry.get("validation_status")
+                )
+            )
+        print("  processed: {}".format(entry.get("processed_filename")))
+    print(
+        "Processed: {}; skipped: {}; failed: {}".format(
+            result["processed_count"], result["skipped_count"], result["failed_count"]
+        )
+    )
+    print("Manifest: {}".format(result["manifest_path"]))
+
+
+def _print_validation_report(report: dict) -> None:
+    print("Validation status: {}".format(report["status"]))
+    print(
+        "Issues: {} errors, {} warnings, {} informational".format(
+            report["issue_counts"]["error"],
+            report["issue_counts"]["warning"],
+            report["issue_counts"]["info"],
+        )
+    )
+    for book in report["books"]:
+        print(
+            "{}: {} ({})".format(
+                book.get("book_id"), book.get("status"), book.get("title")
+            )
+        )
+        print(
+            "  source hash matches: {}; manifest consistent: {}".format(
+                book.get("source_hash_matches"), book.get("manifest_consistent")
+            )
+        )
+        for issue in book.get("issues", []):
+            location = " at {}".format(issue["location"]) if issue.get("location") else ""
+            print(
+                "  {} [{}] {}{}".format(
+                    issue["severity"], issue["code"], issue["message"], location
+                )
+            )
+    for issue in report.get("manifest_issues", []):
+        location = " at {}".format(issue["location"]) if issue.get("location") else ""
+        print(
+            "manifest {} [{}] {}{}".format(
+                issue["severity"], issue["code"], issue["message"], location
+            )
+        )
+
+
+def _print_corpus_statistics(report: dict) -> None:
+    statistics = report["statistics"]
+    print("Books: {}".format(statistics["book_count"]))
+    print("Chapters: {}".format(statistics["chapter_count"]))
+    print("Paragraphs: {}".format(statistics["paragraph_count"]))
+    print("Words: {}".format(statistics["word_count"]))
+    print("Characters: {}".format(statistics["character_count"]))
+    print("Non-whitespace characters: {}".format(statistics["non_whitespace_character_count"]))
+    print("Vocabulary size: {}".format(statistics["vocabulary_size"]))
+    for book in statistics.get("books", []):
+        print(
+            "  {}: {} chapters, {} paragraphs, {} words, {} vocabulary".format(
+                book.get("title"),
+                book.get("chapter_count"),
+                book.get("paragraph_count"),
+                book.get("word_count"),
+                book.get("vocabulary_size"),
+            )
+        )
+    print("Most frequent words:")
+    for item in statistics.get("most_frequent_words", [])[:10]:
+        print("  {!r}: {}".format(item["value"], item["count"]))
+
+
+def _corpus_directory(args: argparse.Namespace) -> Path:
+    return args.corpus_dir if args.corpus_dir is not None else default_corpus_dir()
 
 
 def main() -> int:
@@ -196,8 +338,100 @@ def main() -> int:
         help="Render reserved special-token IDs instead of rejecting them.",
     )
 
+    corpus_parser = subparsers.add_parser(
+        "corpus",
+        help="Inspect, extract, validate, and summarize the external EPUB corpus.",
+    )
+    corpus_subparsers = corpus_parser.add_subparsers(
+        dest="corpus_command", required=True
+    )
+    corpus_inspect_parser = corpus_subparsers.add_parser(
+        "inspect", help="Inspect raw EPUB metadata and structure without extraction."
+    )
+    _add_corpus_directory_argument(corpus_inspect_parser)
+    corpus_extract_parser = corpus_subparsers.add_parser(
+        "extract", help="Extract raw EPUBs into structured processed books."
+    )
+    _add_corpus_directory_argument(corpus_extract_parser)
+    corpus_extract_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite processed books whose source hash changed.",
+    )
+    corpus_extract_parser.add_argument(
+        "--rights-declaration",
+        default=None,
+        help="Provenance statement stored with each processed book.",
+    )
+    corpus_validate_parser = corpus_subparsers.add_parser(
+        "validate", help="Validate processed books, source hashes, and manifest."
+    )
+    _add_corpus_directory_argument(corpus_validate_parser)
+    corpus_stats_parser = corpus_subparsers.add_parser(
+        "stats", help="Compute reproducible corpus and per-book statistics."
+    )
+    _add_corpus_directory_argument(corpus_stats_parser)
+    corpus_list_parser = corpus_subparsers.add_parser(
+        "list", help="List books recorded in the corpus manifest."
+    )
+    _add_corpus_directory_argument(corpus_list_parser)
+
     args = parser.parse_args()
+    exit_code = 0
     try:
+        if args.command == "corpus":
+            corpus_dir = _corpus_directory(args)
+            if args.corpus_command == "inspect":
+                report = inspect_corpus(corpus_dir)
+                _print_corpus_inspection(report)
+                if report["status"] == "error":
+                    exit_code = 1
+            elif args.corpus_command == "extract":
+                result = process_corpus(
+                    corpus_dir,
+                    force=args.force,
+                    rights_declaration=args.rights_declaration,
+                )
+                _print_extraction_result(result, result["manifest"])
+                if result["failed_count"]:
+                    exit_code = 1
+            elif args.corpus_command == "validate":
+                report = run_validation(corpus_dir)
+                report_path = write_report(
+                    corpus_dir, VALIDATION_REPORT_FILENAME, report
+                )
+                _print_validation_report(report)
+                print("Report: {}".format(report_path))
+                if report["status"] == "error":
+                    exit_code = 1
+            elif args.corpus_command == "stats":
+                report = run_statistics(corpus_dir)
+                report_path = write_report(
+                    corpus_dir, STATISTICS_REPORT_FILENAME, report
+                )
+                _print_corpus_statistics(report)
+                print("Report: {}".format(report_path))
+            elif args.corpus_command == "list":
+                manifest = load_manifest(corpus_dir)
+                print("Books: {}".format(len(manifest["books"])))
+                for book in manifest["books"]:
+                    print(
+                        "  {}: {!r} by {} — {} chapters, {} paragraphs, {} words, "
+                        "{}, extraction {}, validation {}".format(
+                            book.get("book_id"),
+                            book.get("title"),
+                            book.get("author"),
+                            book.get("chapter_count"),
+                            book.get("paragraph_count"),
+                            book.get("word_count"),
+                            book.get("processing_status"),
+                            book.get("extraction_status"),
+                            book.get("validation_status"),
+                        )
+                    )
+                    if book.get("error"):
+                        print("    error: {}".format(book["error"]))
+                        exit_code = 1
         if args.command == "tokenizer-info":
             _print_tokenizer_summary(ByteTokenizer())
         elif args.command == "tokenizer-encode":
@@ -354,7 +588,7 @@ def main() -> int:
             )
     except (OSError, TypeError, ValueError, RuntimeError, FloatingPointError) as exc:
         parser.error(str(exc))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
