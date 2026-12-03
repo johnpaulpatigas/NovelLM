@@ -287,6 +287,12 @@ def _validate_base_vocabulary(base: Any) -> None:
                 BASE_BYTE_COUNT
             )
         )
+    if any(
+        not isinstance(value, int) or isinstance(value, bool) for value in byte_values
+    ):
+        raise TokenizerFormatError(
+            "base_vocabulary.byte_values must contain only integers."
+        )
     if byte_values != list(range(BASE_BYTE_COUNT)):
         raise TokenizerFormatError(
             "base_vocabulary.byte_values must be the ordered byte values 0-{}.".format(

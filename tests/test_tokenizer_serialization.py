@@ -145,6 +145,14 @@ def test_duplicate_base_byte_values_are_rejected() -> None:
         tokenizer_from_dict(payload)
 
 
+def test_non_integer_base_byte_values_are_rejected() -> None:
+    payload = tokenizer_to_dict(ByteTokenizer())
+    payload["base_vocabulary"]["byte_values"][1] = True
+    payload = _resign(payload)
+    with pytest.raises(TokenizerFormatError, match="only integers"):
+        tokenizer_from_dict(payload)
+
+
 def test_duplicate_json_keys_are_rejected(tmp_path: Path) -> None:
     path = tmp_path / "duplicate-keys.json"
     path.write_text(
