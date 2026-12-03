@@ -2,9 +2,11 @@
 
 NovelLM is an educational project to build a language model from random initialization, with the long-term goal of generating original English novels. It will use a custom tokenizer, decoder-only Transformer, training pipeline, and evaluation tools. It will not use pretrained models, pretrained weights, external LLM APIs, or Hugging Face Transformers as a model implementation.
 
-## Current milestone: M1.5 — baseline evaluation and model comparison
+## Current milestone: M2.1 — English literary byte tokenizer foundations
 
-M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 added a neural character bigram with a 64-dimensional embedding and a linear output projection. M1.4 added deterministic splitting, mini-batch optimization, validation, scheduling, and checkpoint resume. M1.5 adds a shared-data evaluation framework, JSON reports, and an honest comparison of the two bigram baselines. Both bigrams use only one character of context. There is no Transformer or longer-context model.
+M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 added a neural character bigram with a 64-dimensional embedding and a linear output projection. M1.4 added deterministic splitting, mini-batch optimization, validation, scheduling, and checkpoint resume. M1.5 added a shared-data evaluation framework, JSON reports, and an honest comparison of the two bigram baselines. Both bigrams use only one character of context. There is no Transformer or longer-context model.
+
+M2.1 establishes the tokenizer foundation for the future BPE tokenizer. It provides a complete UTF-8 byte tokenizer, all 256 byte values as stable base tokens, four reserved special tokens, deterministic token/ID mappings, versioned JSON serialization with integrity validation, original synthetic literary fixtures, and inspection commands. Encoding and decoding preserve English text exactly, including curly quotation marks, typographic apostrophes, em dashes, ellipses, whitespace, and paragraph boundaries. **M2.1 does not learn or apply BPE merges**, does not add subword compression, and does not change the M1 character models. The tokenizer design is documented in [`docs/tokenizer.md`](docs/tokenizer.md).
 
 ## Hardware and software
 
@@ -34,7 +36,10 @@ Use an Apple Silicon Python build to get the native arm64 PyTorch wheel and MPS 
 python -m scripts.check_environment
 python -m scripts.test_training
 python -m pytest
-python -m compileall -q scripts tests
+python -m compileall -q novellm scripts tests
+python -m novellm tokenizer-info
+python -m novellm tokenizer-encode "She couldn't believe it."
+python -m novellm tokenizer-decode 83 104 101
 ```
 
 The environment check reports Python, PyTorch, platform, architecture, MPS build/availability, CPU tensor operations, and a separate MPS matrix-multiply/loss/backward/gradient/synchronization result. The training smoke test explicitly selects MPS when it is available and otherwise uses CPU, and reports the selected device.
@@ -348,3 +353,44 @@ The generated MPS text differed from the CPU text because MPS kernels and random
 - Both models condition on exactly one previous character. Perplexity cannot reveal whether a model would maintain plot, character, or style over a novel.
 - The statistical model's transition table and the neural model's learned weights count different things. Raw parameter counts are not quality scores.
 - Future architecture work should use larger, clearly licensed evaluation text, multiple deterministic splits, and confidence intervals or repeated runs before claiming an improvement. M1.5 stops at establishing the baseline; it does not begin tokenizer or Transformer work.
+
+## M2.1: English literary byte tokenizer foundations
+
+M2.1 introduces `novellm/tokenizer/` with a byte-level foundation for the future custom BPE tokenizer. It is not a BPE tokenizer yet: no merges are learned, no subword compression occurs, and the existing character-level bigram models and their M1.5 evaluation results are unchanged. The full design rationale and format details are in [`docs/tokenizer.md`](docs/tokenizer.md).
+
+### Vocabulary and ID policy
+
+- IDs `0`-`255` are the 256 UTF-8 byte values. Byte value `b` always maps to ID `b`.
+- IDs `256`-`259` are reserved special tokens: `<|pad|>`, `<|bos|>`, `<|eos|>`, and `<|sep|>`.
+- IDs `260` onward are reserved for learned BPE merge tokens in M2.2.
+- The M2.1 vocabulary size is 260: 256 base byte tokens plus 4 special tokens.
+- There is no `<|unk|>` token because byte-level encoding represents every valid UTF-8 string. No special token is added without a defined future use.
+
+`encode(text)` converts text to strict UTF-8 bytes and returns byte IDs. It never interprets literal strings such as `<|bos|>` as special tokens. `encode_special(...)` is the explicit path for reserved IDs, and `decode(..., include_special=True)` is the explicit path for rendering them. Ordinary `decode` rejects special IDs so the two decoding modes cannot be confused.
+
+### Exact text preservation
+
+The tokenizer performs no normalization. It preserves capitalization, spelling, punctuation style, spaces, tabs, newlines, blank lines, chapter headings, scene breaks, and paragraph boundaries exactly. Curly quotation marks, curly apostrophes, em dashes, en dashes, ellipses, non-breaking spaces, and other Unicode typography round-trip as their exact UTF-8 bytes. Malformed byte sequences raise `TokenizerError` rather than being replaced with `�`.
+
+### Serialization
+
+`save_tokenizer` and `load_tokenizer` use a deterministic, versioned JSON format. It contains the format version, tokenizer type, base byte vocabulary, special-token definitions, an empty merge list, vocabulary size, and a SHA-256 integrity digest. Loading rejects malformed JSON, unsupported versions or tokenizer types, incompatible metadata, duplicate keys, duplicate or non-contiguous special IDs, duplicate special-token strings, corrupted integrity digests, vocabulary-size mismatches, and non-empty merges. Pickle is not used, and corrupt files are never silently repaired.
+
+### Literary fixtures and tests
+
+Tokenizer tests use original synthetic English passages written for NovelLM. They include descriptive prose, dialogue and attribution, internal thoughts, long and short paragraphs, chapter headings, scene breaks, contractions, possessives, quotation marks, curly apostrophes, em dashes, ellipses, italic-style markers, uncommon fictional names, invented vocabulary, numbers, abbreviations, and whitespace boundaries. No passage is copied from a published novel, and no EPUB or private corpus data is used.
+
+### Tokenizer commands
+
+```sh
+python -m novellm tokenizer-info
+python -m novellm tokenizer-encode "She couldn't believe it."
+python -m novellm tokenizer-decode 83 104 101
+python -m novellm tokenizer-decode 257 --include-special
+```
+
+`tokenizer-info` reports the tokenizer type, vocabulary size, base byte size, special-token IDs, and the fact that zero learned BPE merges exist. `tokenizer-encode` prints the exact encoded IDs and the decoded text. `tokenizer-decode` prints the decoded text.
+
+### What M2.1 does not do
+
+M2.1 does not implement BPE merge learning, subword tokenization, a Transformer, or any change to the M1 bigram models. Byte sequences are therefore longer than future learned-token sequences and are not yet optimized for Transformer training throughput or context-window efficiency. M2.2 will add deterministic BPE merge learning and measure the resulting vocabulary size and sequence-length changes on literary text.
