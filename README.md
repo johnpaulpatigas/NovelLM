@@ -8,7 +8,7 @@ M0 verifies the Python development environment, Apple Silicon MPS availability, 
 
 ## Hardware and software
 
-- Python 3.9 or newer; Python 3.9.6 is the version used to select the pinned dependencies.
+- Python 3.9 or newer; local M0 verification used Python 3.11.18.
 - PyTorch 2.6.0 and pytest 8.3.5 (see `requirements.txt`).
 - Apple Silicon and macOS 12.3 or newer for MPS. CPU-only operation is supported for development and tests.
 - An M1 Mac with 8 GB unified memory can run M0 checks. Later training workloads will need carefully sized batches and context lengths.
@@ -38,5 +38,14 @@ python -m compileall -q scripts tests
 ```
 
 The environment check reports Python, PyTorch, platform, architecture, MPS build/availability, CPU tensor operations, and a separate MPS matrix-multiply/loss/backward/gradient/synchronization result. The training smoke test explicitly selects MPS when it is available and otherwise uses CPU, and reports the selected device.
+
+### M0 verification record
+
+The following results were supplied from manual execution on the local Apple Silicon Mac:
+
+- `python -m scripts.check_environment` — Python 3.11.18, PyTorch 2.6.0, macOS arm64; MPS was built into PyTorch and available. CPU tensor and gradient verification passed. MPS matrix multiplication, loss calculation, backward propagation, finite-gradient checks, and synchronization passed.
+- `python -m scripts.test_training` — passed on MPS for 5 steps. Losses: `1.418376`, `1.344725`, `1.276317`, `1.212944`, `1.154234`.
+
+The supplied automated test results for `python -m pytest -v` were **11 passed, 3 skipped, 0 failed** in 1.32 seconds. The three skips cover conditional tests for unavailable MPS; they were skipped because those unavailable-MPS conditions did not apply on the verified host. These results document M0 only and do not verify a NovelLM language model or later training workloads.
 
 No datasets, books, model weights, or virtual environment are required or committed for M0. The corpus, checkpoints, and experiment directories are reserved for future milestones.
