@@ -2,9 +2,9 @@
 
 NovelLM is an educational project to build a language model from random initialization, with the long-term goal of generating original English novels. It will use a custom tokenizer, decoder-only Transformer, training pipeline, and evaluation tools. It will not use pretrained models, pretrained weights, external LLM APIs, or Hugging Face Transformers as a model implementation.
 
-## Current milestone: M0
+## Current milestone: M1.1 — corpus and character vocabulary
 
-M0 verifies the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. **M0 does not contain a language model.** The miniature network is only a hardware and training-pipeline smoke test.
+M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 adds a small synthetic sample corpus, UTF-8 corpus loading, and deterministic character vocabulary construction with encoding and decoding. **There is not yet an M1 language model.**
 
 ## Hardware and software
 
@@ -48,4 +48,4 @@ The following results were supplied from manual execution on the local Apple Sil
 
 The supplied automated test results for `python -m pytest -v` were **11 passed, 3 skipped, 0 failed** in 1.32 seconds. The three skips cover conditional tests for unavailable MPS; they were skipped because those unavailable-MPS conditions did not apply on the verified host. These results document M0 only and do not verify a NovelLM language model or later training workloads.
 
-No datasets, books, model weights, or virtual environment are required or committed for M0. The corpus, checkpoints, and experiment directories are reserved for future milestones.
+M0 required no dataset or model weights. M1.1 includes only the original synthetic text in `data/sample/`; no external corpus, copyrighted book, model weights, or virtual environment is committed. Checkpoints and experiments remain for later milestones.
