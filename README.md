@@ -2,9 +2,9 @@
 
 NovelLM is an educational project to build a language model from random initialization, with the long-term goal of generating original English novels. It will use a custom tokenizer, decoder-only Transformer, training pipeline, and evaluation tools. It will not use pretrained models, pretrained weights, external LLM APIs, or Hugging Face Transformers as a model implementation.
 
-## Current milestone: M1.2 — statistical character bigram
+## Current milestone: M1.3 — neural character bigram
 
-M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 adds a statistical character bigram baseline that samples from observed next-character frequencies. It does not use PyTorch or a neural network. There is not yet a neural language model.
+M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 adds a neural character bigram with a 64-dimensional embedding and a linear output projection. Both bigrams use only one character of context. There is no Transformer or longer-context model.
 
 ## Hardware and software
 
@@ -86,3 +86,55 @@ Thon w
 ```
 
 This output has local character-like fragments but broken spacing, words, and punctuation, illustrating the model's lack of grammar and longer context.
+
+## M1.3: Neural character bigram
+
+The neural model uses the existing character vocabulary and the same next-character pairs. Its architecture is:
+
+```text
+character ID → embedding lookup → linear projection → logits → next-character prediction
+```
+
+Each **parameter** is a trainable numeric value. The embedding table has one 64-number vector for each vocabulary character. Looking up an input ID selects its vector. During training, the model adjusts those vectors so characters with similar next-character behavior can develop useful representations. The linear projection maps the selected vector to one score per possible next character.
+
+Those scores are **logits**, not probabilities. Returning logits lets PyTorch's cross-entropy apply its numerically stable log-softmax calculation as part of the loss. Softmax exponentiates and normalizes logits into probabilities that sum to one; generation uses those probabilities to sample the next character.
+
+**Cross-entropy** compares the predicted distribution with the target character ID. It is lower when the correct next character receives more probability. Backpropagation applies the chain rule through cross-entropy, the linear projection, and the embedding lookup to calculate each parameter's gradient. AdamW uses those gradients to update the parameters over repeated batches. The small M1.3 demonstration uses one full batch and AdamW; it is not the M1.4 training engine.
+
+For `hello`, the training pairs are `h → e`, `e → l`, `l → l`, and `l → o`. The network sees only the current character ID for each pair. Since `l` has two different targets in these four examples, an exactly memorized one-character mapping cannot always choose the right target; cross-entropy instead learns a distribution over possible next characters.
+
+Autoregressive generation starts with an input character ID, predicts logits, divides by temperature, applies softmax, samples one next ID with PyTorch, then feeds that ID back into the same model. A dedicated seeded PyTorch generator makes sampling repeatable for a fixed model and configuration.
+
+### Statistical and neural bigrams
+
+| Property | Statistical bigram (M1.2) | Neural bigram (M1.3) |
+|---|---|---|
+| Learning method | Count observed transitions | Gradient descent on cross-entropy |
+| Parameters | Conditional probability table | Character embeddings and output projection |
+| Training | Normalize transition frequencies | Update trainable weights with AdamW |
+| Context | One character | One character |
+| Long-range memory | None | None |
+
+The neural version learns a more flexible representation of the current-to-next-character relationship, but it remains a bigram. It has no sentence understanding, plot awareness, or character memory. It cannot learn meaningful long-range structure or produce novels. The sample-corpus experiment uses only the synthetic text in `data/sample/sample.txt`; no model weights are pretrained or downloaded.
+
+Run the small optimization and sample-corpus experiment on CPU, MPS when available, or automatic device selection:
+
+```sh
+python -m scripts.demo_neural_bigram --device auto --steps 150 --seed 17
+```
+
+Explicitly requesting MPS when it is unavailable raises an error; it never silently switches to CPU. M1.3 creates character pairs without crossing document boundaries, but does not yet add a train/validation split or full training engine; those belong to M1.4.
+
+### M1.3 local CPU experiment
+
+In the local CPU run (`python -m scripts.demo_neural_bigram --device cpu --steps 150 --seed 17`), the tiny cyclic sequence used 387 parameters. Its loss fell from `0.896619` to `0.000002`; parameters changed, gradients were finite, and the tiny batch was overfit. The bundled sample corpus has 511 characters, a vocabulary of 35, and 510 next-character pairs. Its 4,515-parameter model's loss fell from `3.714673` to `1.912767` over 150 full-batch updates.
+
+The sample-corpus model generated the following actual 200 characters with seed 42, start `h`, and temperature 1.0:
+
+```text
+hen, s tcketsso t. in thairaty et blem cled herad bethe teron,"I htsa oclevetitand aind ssocrastoghe cha t.
+
+And hira Mited ile appt tir n, whegocranole nd den so t thendetcaven meved tos hatran," th
+```
+
+This run used CPU. MPS was unavailable in that execution environment, so MPS training and generation were not run. The automated MPS tests are conditional and were skipped there.
