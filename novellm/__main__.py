@@ -4,9 +4,14 @@ import argparse
 from dataclasses import replace
 from pathlib import Path
 
-from novellm.data.corpus import load_sample_corpus
+from novellm.data.corpus import load_corpus, load_sample_corpus
 from novellm.data.splits import prepare_character_data
 from novellm.data.vocabulary import CharacterVocabulary
+from novellm.evaluation.comparison import (
+    run_bigram_comparison,
+    summarize_report,
+    write_evaluation_report,
+)
 from novellm.generation.neural_bigram import generate_neural_text
 from novellm.models.bigram import StatisticalBigramModel
 from novellm.training.config import TrainingConfig
@@ -25,6 +30,15 @@ def _fit_sample(smoothing: float) -> tuple[str, StatisticalBigramModel]:
 def _sample_documents() -> tuple[str, ...]:
     """Keep the bundled sample's paragraph boundaries as document boundaries."""
     return tuple(paragraph for paragraph in load_sample_corpus().split("\n\n") if paragraph)
+
+
+def _documents_from_path(path: Path) -> tuple[str, ...]:
+    """Load any UTF-8 text file and treat blank-line paragraphs as documents."""
+    text = load_corpus(path)
+    documents = tuple(paragraph for paragraph in text.split("\n\n") if paragraph)
+    if not documents:
+        raise ValueError("Dataset contains no non-empty text.")
+    return documents
 
 
 def _add_training_arguments(parser: argparse.ArgumentParser) -> None:
@@ -118,6 +132,36 @@ def main() -> int:
     neural_generate_parser.add_argument("--temperature", type=float, default=1.0)
     neural_generate_parser.add_argument("--seed", type=int, default=42)
     neural_generate_parser.add_argument("--device", choices=("auto", "cpu", "mps"), default="auto")
+
+    compare_parser = subparsers.add_parser(
+        "compare-bigrams",
+        help="Compare the statistical and neural bigrams on one shared split.",
+    )
+    _add_training_arguments(compare_parser)
+    compare_parser.set_defaults(checkpoint_dir=Path("checkpoints/evaluation"))
+    compare_parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=None,
+        help="UTF-8 text file whose blank-line paragraphs are separate documents.",
+    )
+    compare_parser.add_argument("--smoothing", type=float, default=0.1)
+    compare_parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Load an existing neural checkpoint instead of training a new model.",
+    )
+    compare_parser.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        help="Report destination; defaults to evaluation/reports/<evaluation-id>.json.",
+    )
+    compare_parser.add_argument("--generation-start", default="T")
+    compare_parser.add_argument("--generation-length", type=int, default=200)
+    compare_parser.add_argument("--generation-seed", type=int, default=42)
+    compare_parser.add_argument("--temperature", type=float, default=1.0)
 
     args = parser.parse_args()
     try:
@@ -219,6 +263,31 @@ def main() -> int:
                 print("Final validation loss: {:.6f}".format(engine.evaluate()))
                 print("Checkpoint: {}".format(config.checkpoint_dir / "latest.pt"))
                 print("Additional recorded steps: {}".format(len(history)))
+        elif args.command == "compare-bigrams":
+            config = _config_from_args(args)
+            documents = (
+                _sample_documents() if args.dataset is None else _documents_from_path(args.dataset)
+            )
+            report = run_bigram_comparison(
+                documents,
+                config,
+                smoothing=args.smoothing,
+                dataset_path=args.dataset,
+                checkpoint_path=args.checkpoint,
+                generation_start=args.generation_start,
+                generation_length=args.generation_length,
+                generation_seed=args.generation_seed,
+                generation_temperature=args.temperature,
+            )
+            report_path = args.report or (
+                Path("evaluation") / "reports" / "{}.json".format(report["evaluation_id"])
+            )
+            write_evaluation_report(report, report_path)
+            print(summarize_report(report))
+            print("Device: {}".format(report["hardware"]["selected_device"]))
+            print("Statistical sample:\n{}".format(report["generation"]["statistical_bigram"]["text"]))
+            print("Neural sample:\n{}".format(report["generation"]["neural_bigram"]["text"]))
+            print("Report: {}".format(report_path))
         else:
             neural_model, vocabulary, _ = load_neural_bigram_checkpoint(
                 str(args.checkpoint), device=args.device
@@ -233,7 +302,7 @@ def main() -> int:
                     seed=args.seed,
                 )
             )
-    except (TypeError, ValueError, RuntimeError, FloatingPointError) as exc:
+    except (OSError, TypeError, ValueError, RuntimeError, FloatingPointError) as exc:
         parser.error(str(exc))
     return 0
 
