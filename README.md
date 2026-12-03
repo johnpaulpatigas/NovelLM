@@ -2,9 +2,9 @@
 
 NovelLM is an educational project to build a language model from random initialization, with the long-term goal of generating original English novels. It will use a custom tokenizer, decoder-only Transformer, training pipeline, and evaluation tools. It will not use pretrained models, pretrained weights, external LLM APIs, or Hugging Face Transformers as a model implementation.
 
-## Current milestone: M1.4 — neural bigram training engine
+## Current milestone: M1.5 — baseline evaluation and model comparison
 
-M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 added a neural character bigram with a 64-dimensional embedding and a linear output projection. M1.4 adds deterministic splitting, mini-batch optimization, validation, scheduling, and checkpoint resume. Both bigrams use only one character of context. There is no Transformer or longer-context model.
+M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 added a neural character bigram with a 64-dimensional embedding and a linear output projection. M1.4 added deterministic splitting, mini-batch optimization, validation, scheduling, and checkpoint resume. M1.5 adds a shared-data evaluation framework, JSON reports, and an honest comparison of the two bigram baselines. Both bigrams use only one character of context. There is no Transformer or longer-context model.
 
 ## Hardware and software
 
@@ -183,4 +183,168 @@ The resumed model generated this 80-character sample with seed 42, start `h`, an
 heogISa cfd sso t. an thed atte t "he  clyk hedcbibsthe te ssthed tsatoc gvRte n
 ```
 
-This experiment ran on CPU. The same 20-step configuration also ran on Apple MPS in the current environment: initial training loss `3.715103`, final training loss `2.434697`, and validation loss `2.738249`, all finite. MPS and CPU losses can differ in the last digits because their kernels differ. The full automated suite reported **105 passed, 5 skipped**; the five skips are tests that run only when MPS is unavailable. Exact MPS reproducibility across hardware or software versions is still not guaranteed.
+This experiment ran on CPU. The same 20-step configuration also ran on Apple MPS in the current environment: initial training loss `3.715103`, final training loss `2.434697`, and validation loss `2.738249`, all finite. MPS and CPU losses can differ in the last digits because their kernels differ. Exact MPS reproducibility across hardware or software versions is still not guaranteed.
+
+## M1.5: Baseline evaluation and model comparison
+
+### Why this milestone exists
+
+A model comparison is only useful if both models see exactly the same data and are measured with the same units. M1.5 establishes that shared baseline before any longer-context architecture is attempted. It does not change either model, and it does not train on the user's book files. The bundled synthetic corpus remains a pipeline test dataset, not a literary-quality benchmark.
+
+### Shared dataset and split
+
+The comparison reuses `prepare_character_data` from M1.4. For the bundled sample, the three paragraphs are kept as separate documents. With seed `17` and validation fraction `0.1`, the split contains:
+
+| Statistic | Value |
+|---|---:|
+| Training documents | 2 |
+| Validation documents | 1 |
+| Training characters | 350 |
+| Validation characters | 157 |
+| Training pairs | 348 |
+| Validation pairs | 156 |
+| Vocabulary size | 35 |
+
+The statistical and neural models receive the same ordered vocabulary and the same validation pairs. No input-target pair crosses a document edge or the train/validation boundary. The JSON report records a hash of the training pairs, a hash of the validation pairs, the source-document hash, and the vocabulary hash so a comparison can be checked later.
+
+### Metrics
+
+- **Negative log-likelihood (NLL):** for one validation pair, `-ln p(target | input)`. Lower is better.
+- **Cross-entropy:** the mean NLL over validation pairs. M1.5 uses natural logarithms.
+- **Perplexity:** `exp(cross-entropy)`. Lower means the model assigns more probability to the observed next characters. It is not a measure of storytelling, grammar, or narrative quality.
+- **Top-1 accuracy:** the fraction of validation pairs for which the highest-probability next character is the target.
+
+A zero-probability validation pair makes cross-entropy and perplexity mathematically undefined. The evaluation code does not silently drop such pairs: it reports how many were unscorable, sets the affected aggregate metrics to `null`, and explains why. Accuracy is still reported when a top-1 prediction exists.
+
+### Statistical baseline
+
+The statistical model is fitted only on training documents. The existing additive-smoothing probability estimate is unchanged. For the comparison, the fitted model receives the shared 35-character vocabulary so validation characters have the same IDs in both models.
+
+Smoothing `0.1` is used in the reported run. Positive smoothing gives every transition nonzero probability, including transitions never observed in training. With zero smoothing on this split, 27 of the 156 validation pairs would have zero probability; cross-entropy and perplexity would then be reported as undefined rather than computed from a filtered subset.
+
+The statistical model's parameter count is reported as `vocabulary_size ** 2` = `1225`, one conditional-probability cell for every input/output character pair. Most cells are zero or unobserved. This count is not directly comparable to the neural model's parameter count.
+
+### Neural baseline
+
+The neural model is the unchanged M1.3 architecture: a 64-dimensional character embedding followed by a linear output projection. It is trained with the M1.4 mini-batch engine on the same training documents. Validation pairs are evaluated in evaluation mode with gradient calculation disabled. The final metrics are computed from the saved checkpoint, not from a separate in-memory copy.
+
+The reported neural configuration was 500 steps, batch size 32, learning rate `0.01`, weight decay `0.01`, cosine scheduling over 500 steps, validation every 25 steps, seed 17, and CPU execution. The model has 4,515 parameters.
+
+### Commands
+
+Run the full comparison and write the default report under `evaluation/reports/`:
+
+```sh
+python -m novellm compare-bigrams \
+  --steps 500 --batch-size 32 --lr 0.01 --weight-decay 0.01 \
+  --validation-interval 25 --scheduler cosine --scheduler-steps 500 \
+  --validation-fraction 0.1 --seed 17 --device cpu \
+  --smoothing 0.1 --generation-start T --generation-length 200 \
+  --generation-seed 42 --temperature 1.0
+```
+
+Evaluate an existing neural checkpoint instead of training a new one:
+
+```sh
+python -m novellm compare-bigrams \
+  --checkpoint checkpoints/evaluation/latest.pt \
+  --device cpu --report evaluation/reports/checkpoint-comparison.json
+```
+
+Use `--dataset path/to/text.txt` to replace the bundled sample. Blank-line paragraphs in that file are treated as separate documents. The default report path is `evaluation/reports/<evaluation-id>.json`. Reports and checkpoints are ignored by Git.
+
+### Report structure
+
+The report is strict JSON and includes the evaluation ID, UTC timestamp, dataset identity and statistics, vocabulary metadata, split configuration, seed, both model configurations, training configuration, metrics, generation configuration and samples, runtimes, hardware/software information, and limitations:
+
+```json
+{
+  "schema_version": 1,
+  "evaluation_id": "eval-...",
+  "timestamp_utc": "2026-...",
+  "dataset": {
+    "path": "data/sample/sample.txt",
+    "source_sha256": "...",
+    "document_sha256": "...",
+    "statistics": {"training_pairs": 348, "validation_pairs": 156, "vocabulary_size": 35},
+    "vocabulary": {"size": 35, "characters": ["..."], "sha256": "..."}
+  },
+  "split": {"validation_fraction": 0.1, "seed": 17, "strategy": "..."},
+  "statistical_model": {"smoothing": 0.1, "parameter_count": 1225},
+  "neural_model": {"embedding_dim": 64, "parameter_count": 4515, "checkpoint": "..."},
+  "training_configuration": {"steps": 500, "batch_size": 32, "...": "..."},
+  "evaluation_metric_units": "natural logarithms over next-character examples",
+  "metrics": {
+    "statistical_bigram": {"cross_entropy": 2.581037, "perplexity": 13.210836, "accuracy": 0.326923},
+    "neural_bigram": {"cross_entropy": 2.760357, "perplexity": 15.805480, "accuracy": 0.307692}
+  },
+  "generation": {"configuration": {"start_character": "T", "seed": 42}, "statistical_bigram": {"text": "..."}, "neural_bigram": {"text": "..."}},
+  "runtime_seconds": {"statistical_training": 0.000167, "neural_training": 0.138366},
+  "hardware": {"selected_device": "cpu", "torch_version": "2.6.0", "...": "..."},
+  "limitations": ["..."]
+}
+```
+
+### CPU comparison result
+
+The executed CPU run produced the following side-by-side result:
+
+| Metric | Statistical bigram | Neural bigram |
+|---|---:|---:|
+| Validation cross-entropy | **2.581037** | 2.760357 |
+| Validation perplexity | **13.210836** | 15.805480 |
+| Validation top-1 accuracy | **0.326923** | 0.307692 |
+| Validation examples | 156 | 156 |
+| Training data | 348 pairs | 348 pairs |
+| Parameter count | 1225 transition cells | 4515 trained parameters |
+| Training time | 0.000167 s | 0.138366 s |
+| Evaluation time | 0.001257 s | 0.002205 s |
+
+On this single split, the smoothed statistical model assigns higher probability to the held-out characters and has slightly higher top-1 accuracy. The neural model's extra parameters do not provide an advantage here. The difference is small relative to the number of validation examples, is measured on one tiny synthetic split, and has not been tested for statistical significance. It would be dishonest to conclude from this run that the statistical model is generally superior, or that the neural architecture is worse as a design.
+
+### Generation comparison
+
+Both samples below used start `T`, requested length 200, seed 42, and temperature 1.0 on the CPU run.
+
+Statistical bigram:
+
+```text
+To casst iARf bon qu
+rof wa athiravedinpoo cb. ad. hadson s hved.irI gadstcleuigan,Ite wha aroiThyRwo ssighameyran traraMkded
+T trof ts m toand thanhahwled cghca s tr cle therocThedRmwFgetSFile thon y
+```
+
+Neural bigram:
+
+```text
+Toogas tcketsso t. in thatcatteet "I m cld thetck bethe terond si tsa oclevetiled t Fr. ssocrastoghe clo t.
+ed "I hira heted ile amis toSqun whegocranolelid sey so t cans qundsteron. at ts hatran," th
+```
+
+Both models preserve spaces, punctuation, and local character sequences to some degree. Both also produce broken words and lose any apparent sentence-level plan. The statistical sample repeats learned fragments more abruptly; the neural sample contains longer word-like stretches such as `tcketsso`, `thetck`, and `whegocranolelid`. These are observations from one deterministic sample, not evidence that either model understands English or narrative. Neither bigram has access to meaningful long-range context.
+
+### MPS verification
+
+The same comparison configuration also ran with `--device mps` on Apple MPS. Statistical metrics were identical. Neural metrics were:
+
+- Cross-entropy: `2.760356848` (CPU: `2.760356726`)
+- Perplexity: `15.805482097` (CPU: `15.805480162`)
+- Accuracy: `0.307692` (same)
+
+The generated MPS text differed from the CPU text because MPS kernels and random-number behavior are not guaranteed to reproduce CPU results exactly. Training took approximately 5.33 s on MPS versus 0.14 s on CPU in this environment; the tiny model is faster to launch and run on CPU here. These timings are indicative only.
+
+### Verification
+
+- Full suite: **125 passed, 5 skipped**. The skipped tests are conditional tests that run only when MPS is unavailable.
+- Python compilation passed.
+- `git diff --check` passed.
+- CPU comparison, checkpoint loading, and report generation passed.
+- MPS comparison passed.
+
+### Limitations and implications for future work
+
+- The corpus has 511 characters and 35 unique characters. It can test plumbing and detect gross implementation errors, but it cannot support a claim about literary modeling.
+- The validation set has only 156 next-character examples. Small loss differences are noisy.
+- Both models condition on exactly one previous character. Perplexity cannot reveal whether a model would maintain plot, character, or style over a novel.
+- The statistical model's transition table and the neural model's learned weights count different things. Raw parameter counts are not quality scores.
+- Future architecture work should use larger, clearly licensed evaluation text, multiple deterministic splits, and confidence intervals or repeated runs before claiming an improvement. M1.5 stops at establishing the baseline; it does not begin tokenizer or Transformer work.
