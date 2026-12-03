@@ -18,6 +18,7 @@ from novellm.corpus import (
     run_validation,
     write_report,
 )
+from novellm.corpus.io import write_json_atomic
 from novellm.corpus.models import count_severity
 from novellm.evaluation.comparison import (
     run_bigram_comparison,
@@ -26,7 +27,15 @@ from novellm.evaluation.comparison import (
 )
 from novellm.generation.neural_bigram import generate_neural_text
 from novellm.models.bigram import StatisticalBigramModel
-from novellm.tokenizer import ByteTokenizer
+from novellm.tokenizer import (
+    BPETokenizer,
+    ByteTokenizer,
+    compare_tokenizers,
+    load_corpus_paragraphs,
+    load_tokenizer,
+    save_tokenizer,
+    train_bpe_from_corpus,
+)
 from novellm.training.config import TrainingConfig
 from novellm.training.engine import (
     build_neural_bigram_engine,
@@ -88,14 +97,17 @@ def _config_from_args(args: argparse.Namespace) -> TrainingConfig:
     )
 
 
-def _print_tokenizer_summary(tokenizer: ByteTokenizer) -> None:
+def _print_tokenizer_summary(tokenizer: object) -> None:
     print("Tokenizer type: {}".format(tokenizer.tokenizer_type))
     print("Vocabulary size: {}".format(tokenizer.vocab_size))
     print("Base byte vocabulary size: {}".format(tokenizer.base_vocabulary_size))
     print("Special tokens:")
     for special in tokenizer.special_tokens.tokens:
         print("  {} = {}".format(special.token, special.id))
-    print("Learned BPE merges: 0 (M2.1 implements byte tokens only)")
+    if isinstance(tokenizer, BPETokenizer):
+        print("Learned BPE merges: {}".format(len(tokenizer.merges)))
+    else:
+        print("Learned BPE merges: 0 (M2.1 implements byte tokens only)")
 
 
 def _add_corpus_directory_argument(parser: argparse.ArgumentParser) -> None:
@@ -321,6 +333,60 @@ def main() -> int:
         help="Report byte vocabulary size, special-token IDs, and merge count.",
     )
 
+    tokenizer_train_bpe = subparsers.add_parser(
+        "tokenizer-train-bpe",
+        help="Train a byte-level BPE tokenizer from the processed corpus.",
+    )
+    _add_corpus_directory_argument(tokenizer_train_bpe)
+    tokenizer_train_bpe.add_argument(
+        "--vocab-size",
+        type=int,
+        default=512,
+        help="Target vocabulary size (must be >= 260).",
+    )
+    tokenizer_train_bpe.add_argument(
+        "--min-frequency",
+        type=int,
+        default=2,
+        help="Minimum pair frequency required to learn a merge.",
+    )
+    tokenizer_train_bpe.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output tokenizer JSON path (defaults to <corpus-dir>/tokenizers/bpe-<vocab-size>.json).",
+    )
+    tokenizer_train_bpe.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        help="Output training report JSON path (defaults to <corpus-dir>/reports/bpe-<vocab-size>.json).",
+    )
+    tokenizer_train_bpe.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow overwriting an existing tokenizer or report file.",
+    )
+
+    tokenizer_eval_bpe = subparsers.add_parser(
+        "tokenizer-evaluate-bpe",
+        help="Compare byte-level tokenization against trained BPE tokenizers.",
+    )
+    _add_corpus_directory_argument(tokenizer_eval_bpe)
+    tokenizer_eval_bpe.add_argument(
+        "--tokenizers",
+        type=Path,
+        nargs="*",
+        default=None,
+        help="Paths to trained BPE tokenizer JSON files (defaults to <corpus-dir>/tokenizers/bpe-*.json).",
+    )
+    tokenizer_eval_bpe.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        help="Output comparison report JSON path (defaults to <corpus-dir>/reports/tokenizer-comparison.json).",
+    )
+
     tokenizer_encode_parser = subparsers.add_parser(
         "tokenizer-encode",
         help="Encode one string as UTF-8 byte token IDs.",
@@ -449,6 +515,94 @@ def main() -> int:
             _print_tokenizer_summary(tokenizer)
             print("Token IDs: {}".format(args.token_ids))
             print("Decoded text: {!r}".format(decoded))
+        elif args.command == "tokenizer-train-bpe":
+            corpus_root = args.corpus_dir if args.corpus_dir is not None else default_corpus_dir()
+            output_path = (
+                args.output
+                if args.output is not None
+                else corpus_root / "tokenizers" / "bpe-{}.json".format(args.vocab_size)
+            )
+            report_path = (
+                args.report
+                if args.report is not None
+                else corpus_root / "reports" / "bpe-{}.json".format(args.vocab_size)
+            )
+            if not args.overwrite and output_path.exists():
+                raise ValueError(
+                    "Tokenizer file already exists (pass --overwrite to replace): {}".format(
+                        output_path
+                    )
+                )
+            tokenizer, report = train_bpe_from_corpus(
+                corpus_dir=corpus_root,
+                target_vocab_size=args.vocab_size,
+                min_frequency=args.min_frequency,
+            )
+            save_tokenizer(tokenizer, output_path)
+            write_json_atomic(report_path, report)
+            print(
+                "Trained BPE tokenizer: target={}, actual={}, merges={}, duration={:.3f}s".format(
+                    report["target_vocab_size"],
+                    report["actual_vocab_size"],
+                    report["learned_merges"],
+                    report["training_duration_seconds"],
+                )
+            )
+            print(
+                "Corpus: {} books, {} paragraphs, {} bytes -> {} tokens ({:.4f} bytes/token)".format(
+                    report["source_books"],
+                    report["training_paragraphs"],
+                    report["initial_corpus_bytes"],
+                    report["total_tokens"],
+                    report["avg_bytes_per_token"],
+                )
+            )
+            print("Stopping reason: {}".format(report["stopping_reason"]))
+            print("Tokenizer saved: {}".format(output_path))
+            print("Report saved: {}".format(report_path))
+        elif args.command == "tokenizer-evaluate-bpe":
+            corpus_root = args.corpus_dir if args.corpus_dir is not None else default_corpus_dir()
+            if args.tokenizers:
+                tokenizer_paths = list(args.tokenizers)
+            else:
+                tok_dir = corpus_root / "tokenizers"
+                tokenizer_paths = sorted(tok_dir.glob("bpe-*.json")) if tok_dir.exists() else []
+            if not tokenizer_paths:
+                raise ValueError(
+                    "No BPE tokenizers found to evaluate. Train one with tokenizer-train-bpe first."
+                )
+            loaded_tokenizers = []
+            for path in tokenizer_paths:
+                tok = load_tokenizer(path)
+                if not isinstance(tok, BPETokenizer):
+                    raise ValueError("Expected BPE tokenizer at {}.".format(path))
+                loaded_tokenizers.append(tok)
+            loaded_tokenizers.sort(key=lambda t: t.vocab_size)
+            paragraphs, _ = load_corpus_paragraphs(corpus_dir=corpus_root)
+            comparison = compare_tokenizers(paragraphs, loaded_tokenizers)
+            report_path = (
+                args.report
+                if args.report is not None
+                else corpus_root / "reports" / "tokenizer-comparison.json"
+            )
+            write_json_atomic(report_path, comparison)
+            print("Evaluated {} paragraphs ({} bytes):".format(
+                comparison["paragraphs"], comparison["baseline_total_bytes"]
+            ))
+            for entry in comparison["results"]:
+                print(
+                    "  {:<4} vocab={:<5} tokens={:<7} avg_len={:<7} bytes/tok={:<6} ratio={:<6}x util={}% failures={}".format(
+                        entry["tokenizer_type"],
+                        entry["vocab_size"],
+                        entry["total_tokens"],
+                        entry["avg_tokens_per_paragraph"],
+                        entry["avg_bytes_per_token"],
+                        entry["compression_ratio_vs_byte"],
+                        entry["vocabulary_utilization_pct"],
+                        entry["round_trip_failures"],
+                    )
+                )
+            print("Comparison report: {}".format(report_path))
         if args.command in ("train-bigram", "inspect-bigram", "generate-bigram"):
             text, model = _fit_sample(args.smoothing)
         if args.command == "train-bigram":

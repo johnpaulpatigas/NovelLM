@@ -8,12 +8,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Tuple, Union
 
 from novellm.tokenizer.base import ByteTokenizer, TokenizerError
+from novellm.tokenizer.bpe import BPEMerge, BPETokenizer
 from novellm.tokenizer.special_tokens import SpecialToken, SpecialTokenSet
 from novellm.tokenizer.vocabulary import BASE_BYTE_COUNT, ByteVocabulary
 
 FORMAT_NAME = "novellm-tokenizer"
 FORMAT_VERSION = 1
+BPE_FORMAT_VERSION = 2
 SUPPORTED_TOKENIZER_TYPE = "byte"
+BPE_TOKENIZER_TYPE = "bpe"
 
 TOKENIZER_METADATA: Mapping[str, str] = {
     "language_scope": "English",
@@ -37,6 +40,22 @@ _TOP_LEVEL_KEYS = (
     "vocab_size",
     "integrity",
 )
+_BPE_TOP_LEVEL_KEYS = (
+    "format",
+    "format_version",
+    "tokenizer_type",
+    "metadata",
+    "base_vocabulary",
+    "special_tokens",
+    "merges",
+    "target_vocab_size",
+    "vocab_size",
+    "training_config",
+    "corpus_provenance",
+    "training_stats",
+    "integrity",
+)
+_MERGE_KEYS = ("rank", "left_id", "right_id", "result_id", "bytes_hex", "frequency")
 _BASE_VOCABULARY_KEYS = ("kind", "size", "byte_values")
 _SPECIAL_TOKEN_KEYS = ("token", "id", "purpose")
 _INTEGRITY_KEYS = ("algorithm", "digest")
@@ -61,32 +80,106 @@ def _integrity_entry(payload: Mapping[str, Any]) -> Dict[str, str]:
     return {"algorithm": _INTEGRITY_ALGORITHM, "digest": digest}
 
 
-def tokenizer_to_dict(tokenizer: ByteTokenizer) -> Dict[str, Any]:
+def tokenizer_to_dict(
+    tokenizer: Union[ByteTokenizer, BPETokenizer],
+) -> Dict[str, Any]:
     """Return a deterministic, JSON-compatible tokenizer specification."""
-    if not isinstance(tokenizer, ByteTokenizer):
-        raise TypeError("tokenizer_to_dict requires a ByteTokenizer instance.")
-    payload: Dict[str, Any] = {
-        "format": FORMAT_NAME,
-        "format_version": FORMAT_VERSION,
-        "tokenizer_type": SUPPORTED_TOKENIZER_TYPE,
-        "metadata": dict(TOKENIZER_METADATA),
-        "base_vocabulary": {
-            "kind": "utf8-byte",
-            "size": BASE_BYTE_COUNT,
-            "byte_values": list(range(BASE_BYTE_COUNT)),
-        },
-        "special_tokens": tokenizer.special_tokens.to_dicts(),
-        "merges": [],
-        "vocab_size": tokenizer.vocab_size,
-    }
-    payload["integrity"] = _integrity_entry(payload)
-    return payload
+    if isinstance(tokenizer, ByteTokenizer):
+        payload: Dict[str, Any] = {
+            "format": FORMAT_NAME,
+            "format_version": FORMAT_VERSION,
+            "tokenizer_type": SUPPORTED_TOKENIZER_TYPE,
+            "metadata": dict(TOKENIZER_METADATA),
+            "base_vocabulary": {
+                "kind": "utf8-byte",
+                "size": BASE_BYTE_COUNT,
+                "byte_values": list(range(BASE_BYTE_COUNT)),
+            },
+            "special_tokens": tokenizer.special_tokens.to_dicts(),
+            "merges": [],
+            "vocab_size": tokenizer.vocab_size,
+        }
+        payload["integrity"] = _integrity_entry(payload)
+        return payload
+
+    if isinstance(tokenizer, BPETokenizer):
+        payload = {
+            "format": FORMAT_NAME,
+            "format_version": BPE_FORMAT_VERSION,
+            "tokenizer_type": BPE_TOKENIZER_TYPE,
+            "metadata": dict(TOKENIZER_METADATA),
+            "base_vocabulary": {
+                "kind": "utf8-byte",
+                "size": BASE_BYTE_COUNT,
+                "byte_values": list(range(BASE_BYTE_COUNT)),
+            },
+            "special_tokens": tokenizer.special_tokens.to_dicts(),
+            "merges": [
+                {
+                    "rank": merge.rank,
+                    "left_id": merge.left_id,
+                    "right_id": merge.right_id,
+                    "result_id": merge.result_id,
+                    "bytes_hex": merge.merged_bytes.hex(),
+                    "frequency": merge.frequency,
+                }
+                for merge in tokenizer.merges
+            ],
+            "target_vocab_size": tokenizer.target_vocab_size,
+            "vocab_size": tokenizer.vocab_size,
+            "training_config": tokenizer.training_config,
+            "corpus_provenance": tokenizer.corpus_provenance,
+            "training_stats": tokenizer.training_stats,
+        }
+        payload["integrity"] = _integrity_entry(payload)
+        return payload
+
+    raise TypeError(
+        "tokenizer_to_dict requires a ByteTokenizer or BPETokenizer instance."
+    )
 
 
-def tokenizer_from_dict(payload: Mapping[str, Any]) -> ByteTokenizer:
-    """Validate a tokenizer specification and construct a byte tokenizer."""
+def tokenizer_from_dict(
+    payload: Mapping[str, Any],
+) -> Union[ByteTokenizer, BPETokenizer]:
+    """Validate a tokenizer specification and construct a tokenizer."""
     if not isinstance(payload, Mapping):
         raise TokenizerFormatError("Tokenizer data must be a JSON object.")
+
+    version = payload.get("format_version")
+    tokenizer_type = payload.get("tokenizer_type")
+    if version == BPE_FORMAT_VERSION or tokenizer_type == BPE_TOKENIZER_TYPE:
+        _require_exact_keys(payload, _BPE_TOP_LEVEL_KEYS, "tokenizer")
+        _validate_bpe_header(payload)
+        _validate_integrity(payload)
+        _validate_metadata(payload["metadata"])
+        _validate_base_vocabulary(payload["base_vocabulary"])
+        specials = _validate_special_tokens(payload["special_tokens"])
+        merges = _validate_bpe_merges(payload["merges"], specials)
+        expected_vocab_size = BASE_BYTE_COUNT + specials.size + len(merges)
+        vocab_size = payload["vocab_size"]
+        if not isinstance(vocab_size, int) or isinstance(vocab_size, bool):
+            raise TokenizerFormatError("vocab_size must be an integer.")
+        if vocab_size != expected_vocab_size:
+            raise TokenizerFormatError(
+                "vocab_size {} does not match expected vocabulary size {}.".format(
+                    vocab_size, expected_vocab_size
+                )
+            )
+        target_vocab_size = payload["target_vocab_size"]
+        if target_vocab_size is not None and (
+            not isinstance(target_vocab_size, int) or isinstance(target_vocab_size, bool)
+        ):
+            raise TokenizerFormatError("target_vocab_size must be an integer or null.")
+        return BPETokenizer(
+            merges=merges,
+            vocabulary=ByteVocabulary(),
+            special_tokens=specials,
+            target_vocab_size=target_vocab_size,
+            training_config=payload["training_config"],
+            corpus_provenance=payload["corpus_provenance"],
+            training_stats=payload["training_stats"],
+        )
 
     _require_exact_keys(payload, _TOP_LEVEL_KEYS, "tokenizer")
     _validate_header(payload)
@@ -230,6 +323,112 @@ def _validate_header(payload: Mapping[str, Any]) -> None:
                 payload["tokenizer_type"], SUPPORTED_TOKENIZER_TYPE
             )
         )
+
+
+def _validate_bpe_header(payload: Mapping[str, Any]) -> None:
+    if payload["format"] != FORMAT_NAME:
+        raise TokenizerFormatError(
+            "Unsupported tokenizer format {!r}; expected {!r}.".format(
+                payload["format"], FORMAT_NAME
+            )
+        )
+    version = payload["format_version"]
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise TokenizerFormatError("format_version must be an integer.")
+    if version != BPE_FORMAT_VERSION:
+        raise TokenizerFormatError(
+            "Unsupported BPE tokenizer format version {}; expected {}.".format(
+                version, BPE_FORMAT_VERSION
+            )
+        )
+    if payload["tokenizer_type"] != BPE_TOKENIZER_TYPE:
+        raise TokenizerFormatError(
+            "Unsupported tokenizer type {!r}; expected {!r}.".format(
+                payload["tokenizer_type"], BPE_TOKENIZER_TYPE
+            )
+        )
+
+
+def _validate_bpe_merges(
+    raw_merges: Any, specials: SpecialTokenSet
+) -> Tuple[BPEMerge, ...]:
+    if not isinstance(raw_merges, list):
+        raise TokenizerFormatError("merges must be a JSON array.")
+    first_merge_id = BASE_BYTE_COUNT + specials.size
+    id_to_bytes: Dict[int, bytes] = {
+        value: bytes([value]) for value in range(BASE_BYTE_COUNT)
+    }
+    seen_pairs: set = set()
+    merges: List[BPEMerge] = []
+    for expected_rank, entry in enumerate(raw_merges):
+        if not isinstance(entry, Mapping):
+            raise TokenizerFormatError("Each merge entry must be a JSON object.")
+        _require_exact_keys(entry, _MERGE_KEYS, "merge")
+        rank = entry["rank"]
+        left_id = entry["left_id"]
+        right_id = entry["right_id"]
+        result_id = entry["result_id"]
+        bytes_hex = entry["bytes_hex"]
+        frequency = entry["frequency"]
+        for name, val in (
+            ("rank", rank),
+            ("left_id", left_id),
+            ("right_id", right_id),
+            ("result_id", result_id),
+            ("frequency", frequency),
+        ):
+            if not isinstance(val, int) or isinstance(val, bool):
+                raise TokenizerFormatError("merge.{} must be an integer.".format(name))
+        if rank != expected_rank:
+            raise TokenizerFormatError(
+                "Merge ranks must be contiguous from 0; expected {}, got {}.".format(
+                    expected_rank, rank
+                )
+            )
+        expected_result_id = first_merge_id + expected_rank
+        if result_id != expected_result_id:
+            raise TokenizerFormatError(
+                "merge.result_id must be {}; got {}.".format(
+                    expected_result_id, result_id
+                )
+            )
+        if left_id not in id_to_bytes or right_id not in id_to_bytes:
+            raise TokenizerFormatError(
+                "Merge {} references unavailable token IDs ({}, {}).".format(
+                    rank, left_id, right_id
+                )
+            )
+        pair = (left_id, right_id)
+        if pair in seen_pairs:
+            raise TokenizerFormatError("Duplicate BPE merge pair {}.".format(pair))
+        seen_pairs.add(pair)
+        if not isinstance(bytes_hex, str):
+            raise TokenizerFormatError("merge.bytes_hex must be a string.")
+        try:
+            merged_bytes = bytes.fromhex(bytes_hex)
+        except ValueError as exc:
+            raise TokenizerFormatError(
+                "merge.bytes_hex is not valid hex: {!r}.".format(bytes_hex)
+            ) from exc
+        expected_bytes = id_to_bytes[left_id] + id_to_bytes[right_id]
+        if merged_bytes != expected_bytes:
+            raise TokenizerFormatError(
+                "Merge {} bytes mismatch: expected {}, got {}.".format(
+                    rank, expected_bytes.hex(), bytes_hex
+                )
+            )
+        id_to_bytes[result_id] = merged_bytes
+        merges.append(
+            BPEMerge(
+                rank=rank,
+                left_id=left_id,
+                right_id=right_id,
+                result_id=result_id,
+                merged_bytes=merged_bytes,
+                frequency=frequency,
+            )
+        )
+    return tuple(merges)
 
 
 def _validate_integrity(payload: Mapping[str, Any]) -> None:
