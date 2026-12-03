@@ -42,6 +42,11 @@ from novellm.training.engine import (
     load_neural_bigram_checkpoint,
     read_checkpoint,
 )
+from novellm.tokenizer.benchmark import run_long_input_benchmarks
+from novellm.tokenizer.heldout import (
+    load_books_for_heldout,
+    run_heldout_experiment,
+)
 
 
 def _fit_sample(smoothing: float) -> tuple[str, StatisticalBigramModel]:
@@ -387,6 +392,60 @@ def main() -> int:
         help="Output comparison report JSON path (defaults to <corpus-dir>/reports/tokenizer-comparison.json).",
     )
 
+    tokenizer_heldout_parser = subparsers.add_parser(
+        "tokenizer-evaluate-heldout",
+        help="Run two-way book-level held-out BPE evaluation.",
+    )
+    _add_corpus_directory_argument(tokenizer_heldout_parser)
+    tokenizer_heldout_parser.add_argument(
+        "--report-dir",
+        type=Path,
+        default=None,
+        help="Output report directory (defaults to <corpus-dir>/reports/m2.4).",
+    )
+    tokenizer_heldout_parser.add_argument(
+        "--vocab-sizes",
+        type=int,
+        nargs="+",
+        default=[512, 1024, 2048, 4096],
+        help="Target vocabulary sizes to train and evaluate.",
+    )
+    tokenizer_heldout_parser.add_argument(
+        "--min-frequency",
+        type=int,
+        default=2,
+        help="Minimum pair frequency for BPE merge learning.",
+    )
+    tokenizer_heldout_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow overwriting existing M2.4 report files.",
+    )
+
+    tokenizer_bench_parser = subparsers.add_parser(
+        "tokenizer-benchmark",
+        help="Run long-input performance benchmarks on tokenizers.",
+    )
+    _add_corpus_directory_argument(tokenizer_bench_parser)
+    tokenizer_bench_parser.add_argument(
+        "--tokenizers",
+        type=Path,
+        nargs="*",
+        default=None,
+        help="Paths to trained BPE tokenizer JSON files (defaults to <corpus-dir>/tokenizers/bpe-*.json).",
+    )
+    tokenizer_bench_parser.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        help="Output benchmark JSON path (defaults to <corpus-dir>/reports/m2.4/long-input-benchmark.json).",
+    )
+    tokenizer_bench_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow overwriting existing benchmark report file.",
+    )
+
     tokenizer_encode_parser = subparsers.add_parser(
         "tokenizer-encode",
         help="Encode one string as UTF-8 byte token IDs.",
@@ -603,6 +662,73 @@ def main() -> int:
                     )
                 )
             print("Comparison report: {}".format(report_path))
+        elif args.command == "tokenizer-evaluate-heldout":
+            corpus_root = args.corpus_dir if args.corpus_dir is not None else default_corpus_dir()
+            report_dir = (
+                args.report_dir
+                if args.report_dir is not None
+                else corpus_root / "reports" / "m2.4"
+            )
+            exp_a_path = report_dir / "experiment-a.json"
+            exp_b_path = report_dir / "experiment-b.json"
+            if not args.overwrite and (exp_a_path.exists() or exp_b_path.exists()):
+                raise ValueError(
+                    "Held-out report files already exist in {} (pass --overwrite to replace).".format(
+                        report_dir
+                    )
+                )
+            books = load_books_for_heldout(corpus_root)
+            if len(books) < 2:
+                raise ValueError("Held-out evaluation requires at least 2 processed books.")
+            book_a, book_b = books[0], books[1]
+            tok_out_dir = corpus_root / "tokenizers" / "m2.4"
+            print("Running Experiment A: train={} -> eval={}".format(book_a["book_id"], book_b["book_id"]))
+            exp_a = run_heldout_experiment(
+                "experiment-a",
+                book_a,
+                book_b,
+                args.vocab_sizes,
+                output_tokenizer_dir=tok_out_dir,
+                min_frequency=args.min_frequency,
+            )
+            write_json_atomic(exp_a_path, exp_a)
+            print("Running Experiment B: train={} -> eval={}".format(book_b["book_id"], book_a["book_id"]))
+            exp_b = run_heldout_experiment(
+                "experiment-b",
+                book_b,
+                book_a,
+                args.vocab_sizes,
+                output_tokenizer_dir=tok_out_dir,
+                min_frequency=args.min_frequency,
+            )
+            write_json_atomic(exp_b_path, exp_b)
+            print("Saved held-out reports to {}".format(report_dir))
+        elif args.command == "tokenizer-benchmark":
+            corpus_root = args.corpus_dir if args.corpus_dir is not None else default_corpus_dir()
+            report_path = (
+                args.report
+                if args.report is not None
+                else corpus_root / "reports" / "m2.4" / "long-input-benchmark.json"
+            )
+            if not args.overwrite and report_path.exists():
+                raise ValueError(
+                    "Benchmark report already exists (pass --overwrite to replace): {}".format(
+                        report_path
+                    )
+                )
+            if args.tokenizers:
+                tokenizer_paths = list(args.tokenizers)
+            else:
+                tok_dir = corpus_root / "tokenizers"
+                tokenizer_paths = sorted(tok_dir.glob("bpe-*.json")) if tok_dir.exists() else []
+            tokenizers_list = [("byte", ByteTokenizer())]
+            for path in tokenizer_paths:
+                tok = load_tokenizer(path)
+                if isinstance(tok, BPETokenizer):
+                    tokenizers_list.append((path.stem, tok))
+            bench_report = run_long_input_benchmarks(tokenizers_list)
+            write_json_atomic(report_path, bench_report)
+            print("Saved benchmark report to {}".format(report_path))
         if args.command in ("train-bigram", "inspect-bigram", "generate-bigram"):
             text, model = _fit_sample(args.smoothing)
         if args.command == "train-bigram":
