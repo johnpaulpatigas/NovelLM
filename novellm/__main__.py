@@ -1,6 +1,7 @@
 """Command-line interface for the educational NovelLM project."""
 
 import argparse
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from novellm.data.corpus import load_corpus, load_sample_corpus
 from novellm.data.splits import prepare_character_data
 from novellm.data.vocabulary import CharacterVocabulary
 from novellm.dataset import (
+    batch_count,
     default_dataset_dir,
     format_dataset_summary,
     load_prepared_dataset,
@@ -48,6 +50,17 @@ from novellm.training.engine import (
     build_neural_bigram_engine,
     load_neural_bigram_checkpoint,
     read_checkpoint,
+)
+from novellm.training.checkpoint import (
+    checkpoint_metadata_summary,
+    metadata_json,
+    read_transformer_checkpoint,
+)
+from novellm.training.transformer_config import TransformerTrainingConfig
+from novellm.training.transformer_engine import (
+    build_transformer_engine,
+    load_transformer_engine,
+    transformer_model_config,
 )
 from novellm.tokenizer.benchmark import run_long_input_benchmarks
 from novellm.tokenizer.heldout import (
@@ -279,6 +292,282 @@ def _add_dataset_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Dataset artifact directory (defaults to <corpus-dir>/datasets/<tokenizer-name>).",
     )
+
+
+def _add_transformer_dataset_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--dataset-dir",
+        type=Path,
+        required=True,
+        help="Prepared M3.1 dataset directory; required, with no synthetic fallback.",
+    )
+    parser.add_argument(
+        "--tokenizer",
+        type=Path,
+        required=True,
+        help="Tokenizer artifact used by the dataset; required and hash-verified.",
+    )
+
+
+def _add_transformer_training_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--lr", "--learning-rate", dest="learning_rate", type=float, default=3e-4)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--adam-beta1", type=float, default=0.9)
+    parser.add_argument("--adam-beta2", type=float, default=0.999)
+    parser.add_argument("--adam-epsilon", type=float, default=1e-8)
+    parser.add_argument("--gradient-clip-norm", type=float, default=1.0)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
+    parser.add_argument("--warmup-steps", type=int, default=0)
+    parser.add_argument(
+        "--lr-decay", choices=("cosine", "constant"), default="cosine"
+    )
+    parser.add_argument("--min-lr-ratio", type=float, default=0.0)
+    parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--device", choices=("auto", "cpu", "mps"), default="auto")
+    parser.add_argument("--deterministic", action="store_true")
+    parser.add_argument(
+        "--checkpoint-dir", type=Path, default=Path("checkpoints/transformer")
+    )
+    parser.add_argument("--checkpoint-interval", type=int, default=0)
+    parser.add_argument("--logging-interval", type=int, default=1)
+    parser.add_argument(
+        "--log-path",
+        type=Path,
+        default=None,
+        help="JSONL metrics destination; defaults to <checkpoint-dir>/training.jsonl.",
+    )
+    parser.add_argument("--validation-batch-limit", type=int, default=None)
+    parser.add_argument(
+        "--max-updates",
+        type=int,
+        default=None,
+        help="Stop after this many optimizer updates and save a resumable checkpoint.",
+    )
+
+
+def _add_transformer_model_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--d-model", type=int, default=None)
+    parser.add_argument("--n-heads", type=int, default=None)
+    parser.add_argument("--d-ff", type=int, default=None)
+    parser.add_argument("--n-layers", type=int, default=None)
+    parser.add_argument("--dropout", type=float, default=None)
+    parser.add_argument("--layer-norm-eps", type=float, default=None)
+
+
+def _add_transformer_output_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=Path,
+        default=None,
+        help="Optional override for the checkpoint directory restored from the checkpoint.",
+    )
+    parser.add_argument(
+        "--log-path",
+        type=Path,
+        default=None,
+        help="Optional JSONL log destination for the resumed run.",
+    )
+
+
+def _transformer_training_config_from_args(
+    args: argparse.Namespace,
+) -> TransformerTrainingConfig:
+    log_path = args.log_path
+    if log_path is None:
+        log_path = Path(args.checkpoint_dir) / "training.jsonl"
+    return TransformerTrainingConfig(
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.learning_rate,
+        weight_decay=args.weight_decay,
+        adam_beta1=args.adam_beta1,
+        adam_beta2=args.adam_beta2,
+        adam_epsilon=args.adam_epsilon,
+        gradient_clip_norm=args.gradient_clip_norm,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        warmup_steps=args.warmup_steps,
+        lr_decay=args.lr_decay,
+        min_lr_ratio=args.min_lr_ratio,
+        seed=args.seed,
+        device=args.device,
+        deterministic=args.deterministic,
+        checkpoint_interval=args.checkpoint_interval,
+        logging_interval=args.logging_interval,
+        checkpoint_dir=args.checkpoint_dir,
+        log_path=log_path,
+        validation_batch_limit=args.validation_batch_limit,
+    )
+
+
+def _transformer_model_config_from_args(
+    args: argparse.Namespace, dataset: object
+):
+    overrides = {}
+    for argument, field in (
+        ("d_model", "d_model"),
+        ("n_heads", "n_heads"),
+        ("d_ff", "d_ff"),
+        ("n_layers", "n_layers"),
+        ("dropout", "dropout"),
+        ("layer_norm_eps", "layer_norm_eps"),
+    ):
+        value = getattr(args, argument, None)
+        if value is not None:
+            overrides[field] = value
+    return transformer_model_config(dataset, **overrides)
+
+
+def _load_transformer_dataset(args: argparse.Namespace):
+    return load_prepared_dataset(
+        Path(args.dataset_dir).expanduser(),
+        verify_tokenizer=True,
+        tokenizer_path=Path(args.tokenizer).expanduser(),
+    )
+
+
+def _print_transformer_run_summary(engine, records: list) -> None:
+    print("Device: {}".format(engine.device))
+    print(
+        "Dataset: {} training sequences, {} validation sequences".format(
+            engine.dataset.train.sequence_count,
+            engine.dataset.validation.sequence_count,
+        )
+    )
+    print(
+        "Model: d_model={}, n_heads={}, d_ff={}, n_layers={}, parameters={}".format(
+            engine.model.config.d_model,
+            engine.model.config.n_heads,
+            engine.model.config.d_ff,
+            engine.model.config.n_layers,
+            engine.model.parameter_summary()["trainable_parameters"],
+        )
+    )
+    print(
+        "Batching: micro-batch={}, accumulation={}, effective batch={}".format(
+            engine.config.batch_size,
+            engine.config.gradient_accumulation_steps,
+            engine.config.effective_batch_size,
+        )
+    )
+    print(
+        "Schedule: {} micro-batches/epoch, {} optimizer updates/epoch, {} total updates".format(
+            engine.micro_batches_per_epoch,
+            engine.updates_per_epoch,
+            engine.total_optimizer_steps,
+        )
+    )
+    print(
+        "Progress: epoch {}/{}, optimizer updates {}/{}, target tokens seen {}".format(
+            engine.epoch,
+            engine.config.epochs,
+            engine.optimizer_updates,
+            engine.total_optimizer_steps,
+            engine.progress["tokens_seen"],
+        )
+    )
+    best = engine.progress["best_validation_loss"]
+    if best is not None:
+        print("Best validation loss: {:.6f}".format(best))
+    final_records = [record for record in records if record["event"] == "epoch"]
+    if final_records:
+        latest = final_records[-1]
+        print("Final epoch train loss: {:.6f}".format(latest["train_loss"]))
+        print(
+            "Final validation loss: {:.6f} (perplexity {:.6f})".format(
+                latest["validation_loss"], latest["validation_perplexity"]
+            )
+        )
+    print("Checkpoint: {}".format(Path(engine.config.checkpoint_dir) / "latest.pt"))
+    if engine.config.log_path is not None:
+        print("Metrics log: {}".format(engine.config.log_path))
+    if not engine.finished:
+        print(
+            "Stopped before completion; resume with 'transformer resume' and the saved checkpoint."
+        )
+
+
+def _run_transformer_training(args: argparse.Namespace, *, resume: bool) -> None:
+    dataset = _load_transformer_dataset(args)
+    if resume:
+        overrides = {}
+        if args.checkpoint_dir is not None:
+            overrides["checkpoint_dir"] = args.checkpoint_dir
+        if args.log_path is not None:
+            overrides["log_path"] = args.log_path
+        engine = load_transformer_engine(
+            args.checkpoint,
+            dataset,
+            device=args.device,
+            config_overrides=overrides,
+        )
+    else:
+        config = _transformer_training_config_from_args(args)
+        model_config = _transformer_model_config_from_args(args, dataset)
+        engine = build_transformer_engine(dataset, config, model_config=model_config)
+
+    records = engine.train(max_updates=args.max_updates)
+    _print_transformer_run_summary(engine, records)
+
+
+def _run_transformer_evaluate(args: argparse.Namespace) -> None:
+    dataset = _load_transformer_dataset(args)
+    overrides = {}
+    if args.validation_batch_limit is not None:
+        overrides["validation_batch_limit"] = args.validation_batch_limit
+    engine = load_transformer_engine(
+        args.checkpoint,
+        dataset,
+        device=args.device,
+        config_overrides=overrides,
+    )
+    result = engine.evaluate()
+    print("Device: {}".format(engine.device))
+    print("Checkpoint: {}".format(args.checkpoint))
+    print("Validation loss: {:.6f}".format(result["loss"]))
+    print("Validation perplexity: {:.6f}".format(result["perplexity"]))
+    print("Valid target tokens: {}".format(result["valid_target_tokens"]))
+    print("Validation micro-batches: {}".format(result["batches"]))
+    print("Validation duration seconds: {:.6f}".format(result["duration_seconds"]))
+
+
+def _run_transformer_inspect_config(args: argparse.Namespace) -> None:
+    dataset = _load_transformer_dataset(args)
+    config = _transformer_training_config_from_args(args)
+    model_config = _transformer_model_config_from_args(args, dataset)
+    micro_batches = batch_count(dataset.train.sequence_count, config.batch_size)
+    updates_per_epoch = (
+        micro_batches + config.gradient_accumulation_steps - 1
+    ) // config.gradient_accumulation_steps
+    total_updates = config.epochs * updates_per_epoch
+    config.validate_schedule_bounds(total_updates)
+    payload = {
+        "dataset": {
+            "train_sequences": dataset.train.sequence_count,
+            "validation_sequences": dataset.validation.sequence_count,
+            "train_tokens": dataset.train.token_count,
+            "validation_tokens": dataset.validation.token_count,
+            "context_length": dataset.config.context_length,
+            "tokenizer_id": dataset.tokenizer.identifier,
+            "tokenizer_sha256": dataset.tokenizer.sha256,
+        },
+        "model_config": model_config.to_dict(),
+        "training_config": config.to_dict(),
+        "schedule": {
+            "micro_batches_per_epoch": micro_batches,
+            "optimizer_updates_per_epoch": updates_per_epoch,
+            "total_optimizer_updates": total_updates,
+            "effective_batch_size": config.effective_batch_size,
+            "device": config.device,
+        },
+    }
+    print(json.dumps(payload, indent=2, sort_keys=True))
+
+
+def _run_transformer_inspect_checkpoint(args: argparse.Namespace) -> None:
+    payload = read_transformer_checkpoint(args.checkpoint)
+    print(metadata_json(payload))
 
 
 def _print_dataset_validation(report: dict) -> None:
@@ -594,6 +883,59 @@ def main() -> int:
         help="Validate artifacts and tokenizer hashes without reloading the corpus.",
     )
 
+    transformer_parser = subparsers.add_parser(
+        "transformer", help="Train, resume, evaluate, or inspect the M3.3 Transformer."
+    )
+    transformer_subparsers = transformer_parser.add_subparsers(
+        dest="transformer_command", required=True
+    )
+
+    transformer_train_parser = transformer_subparsers.add_parser(
+        "train", help="Train a Transformer on an explicit prepared dataset."
+    )
+    _add_transformer_dataset_arguments(transformer_train_parser)
+    _add_transformer_training_arguments(transformer_train_parser)
+    _add_transformer_model_arguments(transformer_train_parser)
+
+    transformer_resume_parser = transformer_subparsers.add_parser(
+        "resume", help="Resume Transformer training from a validated checkpoint."
+    )
+    _add_transformer_dataset_arguments(transformer_resume_parser)
+    transformer_resume_parser.add_argument("--checkpoint", type=Path, required=True)
+    transformer_resume_parser.add_argument(
+        "--device", choices=("auto", "cpu", "mps"), default=None
+    )
+    transformer_resume_parser.add_argument("--max-updates", type=int, default=None)
+    _add_transformer_output_arguments(transformer_resume_parser)
+
+    transformer_evaluate_parser = transformer_subparsers.add_parser(
+        "evaluate", help="Evaluate a Transformer checkpoint on its validation split."
+    )
+    _add_transformer_dataset_arguments(transformer_evaluate_parser)
+    transformer_evaluate_parser.add_argument("--checkpoint", type=Path, required=True)
+    transformer_evaluate_parser.add_argument(
+        "--device", choices=("auto", "cpu", "mps"), default=None
+    )
+    transformer_evaluate_parser.add_argument(
+        "--validation-batch-limit", type=int, default=None
+    )
+
+    transformer_inspect_config_parser = transformer_subparsers.add_parser(
+        "inspect-config",
+        help="Print the resolved model, data, and training configuration without training.",
+    )
+    _add_transformer_dataset_arguments(transformer_inspect_config_parser)
+    _add_transformer_training_arguments(transformer_inspect_config_parser)
+    _add_transformer_model_arguments(transformer_inspect_config_parser)
+
+    transformer_inspect_checkpoint_parser = transformer_subparsers.add_parser(
+        "inspect-checkpoint",
+        help="Print checkpoint metadata without loading model tensors or novel text.",
+    )
+    transformer_inspect_checkpoint_parser.add_argument(
+        "--checkpoint", type=Path, required=True
+    )
+
     args = parser.parse_args()
     exit_code = 0
     try:
@@ -650,6 +992,17 @@ def main() -> int:
                     if book.get("error"):
                         print("    error: {}".format(book["error"]))
                         exit_code = 1
+        if args.command == "transformer":
+            if args.transformer_command == "train":
+                _run_transformer_training(args, resume=False)
+            elif args.transformer_command == "resume":
+                _run_transformer_training(args, resume=True)
+            elif args.transformer_command == "evaluate":
+                _run_transformer_evaluate(args)
+            elif args.transformer_command == "inspect-config":
+                _run_transformer_inspect_config(args)
+            elif args.transformer_command == "inspect-checkpoint":
+                _run_transformer_inspect_checkpoint(args)
         if args.command == "prepare-dataset":
             corpus_root = _corpus_directory(args)
             tokenizer_path = _dataset_tokenizer_path(args, corpus_root)
