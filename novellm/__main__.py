@@ -51,6 +51,11 @@ from novellm.training.engine import (
     load_neural_bigram_checkpoint,
     read_checkpoint,
 )
+from novellm.generation import (
+    GenerationConfig,
+    generate_text,
+    load_model_for_generation,
+)
 from novellm.training.checkpoint import (
     checkpoint_metadata_summary,
     metadata_json,
@@ -570,6 +575,40 @@ def _run_transformer_inspect_checkpoint(args: argparse.Namespace) -> None:
     print(metadata_json(payload))
 
 
+def _run_transformer_generate(args: argparse.Namespace) -> None:
+    if args.prompt is not None:
+        prompt = args.prompt
+    else:
+        prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+
+    tokenizer = load_tokenizer(args.tokenizer)
+    model, _ = load_model_for_generation(
+        args.checkpoint,
+        tokenizer=tokenizer,
+        device=args.device,
+    )
+    config = GenerationConfig(
+        max_new_tokens=args.max_new_tokens,
+        temperature=args.temperature,
+        top_k=args.top_k,
+        seed=args.seed,
+        greedy=args.greedy,
+        stop_on_eos=not args.no_stop_on_eos,
+    )
+    result = generate_text(model, tokenizer, prompt, config)
+    if args.output is not None:
+        output_path = Path(args.output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(result.text, encoding="utf-8")
+        print(
+            "Saved {} generated tokens to {} (device={}).".format(
+                result.generated_token_count, output_path, result.device
+            )
+        )
+    else:
+        print(result.text)
+
+
 def _print_dataset_validation(report: dict) -> None:
     for check in report["checks"]:
         print(
@@ -936,6 +975,42 @@ def main() -> int:
         "--checkpoint", type=Path, required=True
     )
 
+    transformer_generate_parser = transformer_subparsers.add_parser(
+        "generate",
+        help="Generate text autoregressively from a trained Transformer checkpoint.",
+    )
+    transformer_generate_parser.add_argument(
+        "--checkpoint", type=Path, required=True
+    )
+    transformer_generate_parser.add_argument(
+        "--tokenizer", type=Path, required=True
+    )
+    prompt_group = transformer_generate_parser.add_mutually_exclusive_group(
+        required=True
+    )
+    prompt_group.add_argument("--prompt", type=str, default=None)
+    prompt_group.add_argument("--prompt-file", type=Path, default=None)
+    transformer_generate_parser.add_argument(
+        "--max-new-tokens", type=int, default=128
+    )
+    transformer_generate_parser.add_argument(
+        "--temperature", type=float, default=1.0
+    )
+    transformer_generate_parser.add_argument("--top-k", type=int, default=0)
+    transformer_generate_parser.add_argument("--seed", type=int, default=None)
+    transformer_generate_parser.add_argument(
+        "--greedy", action="store_true", default=False
+    )
+    transformer_generate_parser.add_argument(
+        "--no-stop-on-eos", action="store_true", default=False
+    )
+    transformer_generate_parser.add_argument(
+        "--device", choices=("auto", "cpu", "mps"), default="auto"
+    )
+    transformer_generate_parser.add_argument(
+        "--output", type=Path, default=None
+    )
+
     args = parser.parse_args()
     exit_code = 0
     try:
@@ -1003,6 +1078,8 @@ def main() -> int:
                 _run_transformer_inspect_config(args)
             elif args.transformer_command == "inspect-checkpoint":
                 _run_transformer_inspect_checkpoint(args)
+            elif args.transformer_command == "generate":
+                _run_transformer_generate(args)
         if args.command == "prepare-dataset":
             corpus_root = _corpus_directory(args)
             tokenizer_path = _dataset_tokenizer_path(args, corpus_root)
