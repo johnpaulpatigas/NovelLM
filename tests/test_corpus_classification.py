@@ -162,3 +162,85 @@ def test_classification_extraction_validation_and_dataset_filtering(tmp_path: Pa
         "supplementary": 3,
         "unknown": 1,
     }
+
+
+def test_front_back_matter_and_propagation(tmp_path: Path) -> None:
+    book = epub.EpubBook()
+    book.set_identifier("synthetic-front-back-001")
+    book.set_title("Synthetic Front Back Novel")
+    book.set_language("en")
+    book.add_author("Test Author")
+
+    title_page = epub.EpubHtml(title="Title", file_name="title.xhtml", lang="en")
+    title_page.set_content("<html><body><p>Synthetic Front Back Novel by Test Author</p></body></html>")
+
+    also_by = epub.EpubHtml(title="By the Same Author", file_name="also.xhtml", lang="en")
+    also_by.set_content("<html><body><p>Earlier Novel</p><p>Another Novel</p></body></html>")
+
+    ch1 = epub.EpubHtml(title="Chapter 1", file_name="ch1.xhtml", lang="en")
+    ch1.set_content("<html><body><h1>Chapter 1</h1><p>Short but real narrative.</p></body></html>")
+
+    epilogue = epub.EpubHtml(title="Epilogue", file_name="epilogue.xhtml", lang="en")
+    epilogue.set_content("<html><body><h1>Epilogue</h1><p>Years later, the harbor remained quiet.</p></body></html>")
+
+    chars = epub.EpubHtml(title="List of Characters", file_name="chars.xhtml", lang="en")
+    chars.set_content(
+        "<html><body><h1>List of Characters</h1>"
+        "<p>Alice: protagonist</p><p>Bob: sailor</p><p>Carol: baker</p>"
+        "<p>Dave: captain</p><p>Eve: scholar</p></body></html>"
+    )
+
+    perms = epub.EpubHtml(title="Permissions Acknowledgments", file_name="perms.xhtml", lang="en")
+    perms.set_content("<html><body><h1>Permissions Acknowledgments</h1><p>Used by permission.</p></body></html>")
+
+    rgg = epub.EpubHtml(title="Reading Group Guide", file_name="rgg.xhtml", lang="en")
+    rgg.set_content("<html><body><h1>Reading Group Guide</h1><a href='#q'>Click here</a></body></html>")
+
+    bio = epub.EpubHtml(title="Test Author on Test Author", file_name="bio.xhtml", lang="en")
+    bio.set_content("<html><body><h1>Test Author on Test Author</h1><p>I grew up near the sea.</p></body></html>")
+
+    preview_prologue = epub.EpubHtml(title="Prologue", file_name="prev_pro.xhtml", lang="en")
+    preview_prologue.set_content("<html><body><h1>Prologue</h1><p>Sequel preview opening.</p></body></html>")
+
+    preview_one = epub.EpubHtml(title="One", file_name="prev_one.xhtml", lang="en")
+    preview_one.set_content("<html><body><h1>One</h1><p>Sequel chapter one.</p></body></html>")
+
+    items = [
+        title_page,
+        also_by,
+        ch1,
+        epilogue,
+        chars,
+        perms,
+        rgg,
+        bio,
+        preview_prologue,
+        preview_one,
+    ]
+    for item in items:
+        book.add_item(item)
+    book.toc = tuple(
+        epub.Link(item.file_name, item.title, item.file_name.replace(".xhtml", ""))
+        for item in items
+    )
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", *items]
+
+    epub_path = tmp_path / "front_back.epub"
+    epub.write_epub(str(epub_path), book, {})
+    extracted = extract_epub(epub_path)
+
+    roles = [(c["title"], c["content_role"]) for c in extracted["chapters"]]
+    assert roles == [
+        ("Title", ROLE_SUPPLEMENTARY),
+        ("By the Same Author", ROLE_SUPPLEMENTARY),
+        ("Chapter 1", ROLE_NARRATIVE),
+        ("Epilogue", ROLE_NARRATIVE),
+        ("List of Characters", ROLE_SUPPLEMENTARY),
+        ("Permissions Acknowledgments", ROLE_SUPPLEMENTARY),
+        ("Reading Group Guide", ROLE_SUPPLEMENTARY),
+        ("Test Author on Test Author", ROLE_SUPPLEMENTARY),
+        ("Prologue", ROLE_SUPPLEMENTARY),
+        ("One", ROLE_SUPPLEMENTARY),
+    ]
