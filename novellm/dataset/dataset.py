@@ -14,7 +14,7 @@ import os
 import sys
 import tempfile
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -274,6 +274,7 @@ class LiteraryCorpus:
     corpus_root: str
     manifest_path: Optional[str]
     manifest_sha256: Optional[str]
+    excluded_role_counts: Dict[str, int] = field(default_factory=dict)
 
     @property
     def book_count(self) -> int:

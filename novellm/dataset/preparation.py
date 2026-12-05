@@ -225,6 +225,7 @@ def load_literary_corpus(corpus_dir: Union[str, Path]) -> LiteraryCorpus:
     books: List[CorpusBook] = []
     seen_book_ids = set()
     seen_chapter_ids = set()
+    excluded_role_counts: Dict[str, int] = {"structural": 0, "supplementary": 0, "unknown": 0}
     for path in processed_files:
         try:
             payload = read_json(path)
@@ -259,6 +260,11 @@ def load_literary_corpus(corpus_dir: Union[str, Path]) -> LiteraryCorpus:
             location = "{} chapter {}".format(path.name, chapter_index)
             if not isinstance(raw_chapter, Mapping):
                 raise DatasetError("{} is not a JSON object.".format(location))
+            content_role = raw_chapter.get("content_role", "narrative")
+            if content_role != "narrative":
+                role_key = str(content_role)
+                excluded_role_counts[role_key] = excluded_role_counts.get(role_key, 0) + 1
+                continue
             chapter_id = raw_chapter.get("chapter_id")
             if chapter_id is not None and not isinstance(chapter_id, str):
                 raise DatasetError("{} has a non-string chapter_id.".format(location))
@@ -342,6 +348,7 @@ def load_literary_corpus(corpus_dir: Union[str, Path]) -> LiteraryCorpus:
         corpus_root=str(paths["root"].resolve()),
         manifest_path=manifest_path_value,
         manifest_sha256=manifest_sha256,
+        excluded_role_counts=excluded_role_counts,
     )
 
 
@@ -582,6 +589,7 @@ def _corpus_summary(corpus: LiteraryCorpus) -> Dict[str, Any]:
         "book_count": corpus.book_count,
         "chapter_count": corpus.chapter_count,
         "paragraph_count": corpus.paragraph_count,
+        "excluded_role_counts": dict(corpus.excluded_role_counts),
         "source_hashes": corpus.source_hashes(),
         "processed_file_hashes": corpus.processed_hashes(),
         "books": books,
