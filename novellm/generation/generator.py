@@ -34,6 +34,11 @@ def _special_token_id(tokenizer: Any, token_str: str) -> Optional[int]:
     special_tokens = getattr(tokenizer, "special_tokens", None)
     if special_tokens is None:
         return None
+    if hasattr(special_tokens, "id_for_token"):
+        try:
+            return int(special_tokens.id_for_token(token_str))
+        except KeyError:
+            return None
     if hasattr(special_tokens, "token_to_id"):
         try:
             return int(special_tokens.token_to_id(token_str))
