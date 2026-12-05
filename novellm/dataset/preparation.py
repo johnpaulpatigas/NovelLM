@@ -70,7 +70,7 @@ class ParagraphWindowPlan:
 def load_verified_tokenizer(
     path: Union[str, Path],
     *,
-    expected_vocab_size: int = EXPECTED_BPE_2048_VOCAB_SIZE,
+    expected_vocab_size: int | None = None,
 ) -> TokenizerReference:
     """Load the selected BPE artifact and verify all M3.1 requirements.
 
@@ -81,13 +81,15 @@ def load_verified_tokenizer(
     source = Path(path).expanduser()
     if not source.is_file():
         raise DatasetError(
-            "Tokenizer artifact does not exist: {}. Expected the selected "
-            "BPE-{} JSON artifact.".format(source, expected_vocab_size)
+            "Tokenizer artifact does not exist: {}. Expected a valid BPE JSON "
+            "artifact.".format(source)
         )
-    if not isinstance(expected_vocab_size, int) or isinstance(
-        expected_vocab_size, bool
-    ) or expected_vocab_size < BASE_BYTE_COUNT:
-        raise ValueError("expected_vocab_size must be an integer >= 256.")
+    if expected_vocab_size is not None and (
+        not isinstance(expected_vocab_size, int)
+        or isinstance(expected_vocab_size, bool)
+        or expected_vocab_size < BASE_BYTE_COUNT
+    ):
+        raise ValueError("expected_vocab_size must be None or an integer >= 256.")
     try:
         payload = read_json(source)
     except CorpusError as exc:
@@ -104,15 +106,17 @@ def load_verified_tokenizer(
         ) from exc
     if not isinstance(tokenizer, BPETokenizer):
         raise DatasetError(
-            "Expected a BPE tokenizer at {}; found {!r}. M3.1 requires the "
-            "selected BPE-{} artifact.".format(
-                source, getattr(tokenizer, "tokenizer_type", type(tokenizer).__name__),
-                expected_vocab_size,
+            "Expected a BPE tokenizer at {}; found {!r}.".format(
+                source,
+                getattr(tokenizer, "tokenizer_type", type(tokenizer).__name__),
             )
         )
-    if tokenizer.vocab_size != expected_vocab_size:
+    if (
+        expected_vocab_size is not None
+        and tokenizer.vocab_size != expected_vocab_size
+    ):
         raise DatasetError(
-            "Tokenizer vocabulary size is {}; M3.1 requires exactly {}.".format(
+            "Tokenizer vocabulary size is {}; expected exactly {}.".format(
                 tokenizer.vocab_size, expected_vocab_size
             )
         )
@@ -604,7 +608,7 @@ def prepare_dataset(
     validation_fraction: float = 0.1,
     seed: int = 17,
     context_length: int = 128,
-    expected_vocab_size: int = EXPECTED_BPE_2048_VOCAB_SIZE,
+    expected_vocab_size: int | None = None,
 ) -> PreparedDataset:
     """Load, tokenize, split, and describe a deterministic token dataset."""
     config = DatasetConfig(
@@ -698,7 +702,7 @@ def prepare_and_save_dataset(
     validation_fraction: float = 0.1,
     seed: int = 17,
     context_length: int = 128,
-    expected_vocab_size: int = EXPECTED_BPE_2048_VOCAB_SIZE,
+    expected_vocab_size: int | None = None,
     overwrite: bool = False,
 ) -> Tuple[PreparedDataset, Path]:
     """Prepare a dataset, write its artifacts, and reload it for verification."""

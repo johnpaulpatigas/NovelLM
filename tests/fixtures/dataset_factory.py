@@ -224,8 +224,10 @@ def _random_word(rng: random.Random, minimum: int = 3, maximum: int = 9) -> str:
     )
 
 
-def build_synthetic_bpe_2048(path: Union[Path, str], seed: int = 2026) -> Path:
-    """Train and save a deterministic 2048-vocabulary BPE tokenizer for tests."""
+def build_synthetic_bpe_2048(
+    path: Union[Path, str], seed: int = 2026, target_vocab_size: int = 2048
+) -> Path:
+    """Train and save a deterministic BPE tokenizer for tests."""
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
@@ -234,12 +236,14 @@ def build_synthetic_bpe_2048(path: Union[Path, str], seed: int = 2026) -> Path:
         words = [_random_word(rng) for _ in range(18)]
         paragraphs.append(" ".join(words) + ".")
     tokenizer, report = train_bpe(
-        paragraphs, target_vocab_size=2048, min_frequency=1
+        paragraphs, target_vocab_size=target_vocab_size, min_frequency=1
     )
-    if tokenizer.vocab_size != 2048:
+    if tokenizer.vocab_size != target_vocab_size:
         raise AssertionError(
-            "Synthetic tokenizer stopped at vocabulary {} ({}) instead of 2048.".format(
-                tokenizer.vocab_size, report.get("stopping_reason")
+            "Synthetic tokenizer stopped at vocabulary {} ({}) instead of {}.".format(
+                tokenizer.vocab_size,
+                report.get("stopping_reason"),
+                target_vocab_size,
             )
         )
     save_tokenizer(tokenizer, destination)

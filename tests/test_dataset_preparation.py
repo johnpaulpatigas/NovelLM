@@ -191,7 +191,7 @@ def test_disjoint_window_plan_never_crosses_boundaries(
         assert flattened == expected
 
 
-def test_tokenizer_verification_requires_the_selected_bpe_2048(
+def test_tokenizer_verification_accepts_bpe_2048_and_checks_explicit_size(
     synthetic_tokenizer_path: Path, tmp_path: Path
 ) -> None:
     reference = load_verified_tokenizer(synthetic_tokenizer_path)
@@ -209,6 +209,22 @@ def test_tokenizer_verification_requires_the_selected_bpe_2048(
     corrupt.write_text("{not json", encoding="utf-8")
     with pytest.raises(DatasetError, match="serialization validation|not valid JSON"):
         load_verified_tokenizer(corrupt)
+
+
+
+def test_tokenizer_verification_accepts_bpe_4096_by_default(
+    synthetic_tokenizer_4096_path: Path,
+) -> None:
+    reference = load_verified_tokenizer(synthetic_tokenizer_4096_path)
+
+    assert reference.vocab_size == 4096
+    assert reference.special_token_id(PAD_TOKEN) == 256
+
+    with pytest.raises(DatasetError, match="vocabulary size"):
+        load_verified_tokenizer(
+            synthetic_tokenizer_4096_path,
+            expected_vocab_size=2048,
+        )
 
 
 def test_summary_and_statistics_never_include_paragraph_text(
