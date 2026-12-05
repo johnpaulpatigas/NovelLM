@@ -159,3 +159,21 @@ or processed novel text, manifest, or report is committed. Published metadata
 may not match a user's rights declaration; that discrepancy is recorded in
 `provenance` and should be resolved by the corpus owner before any use beyond
 local research.
+
+## Content-Role Classification and Reprocessing
+
+Each extracted section in `chapters` carries a `content_role` field:
+
+- `narrative`: Story prose (chapters, prologues, epilogues) used for narrative training.
+- `structural`: Part dividers and organizational headings (e.g., `PART I`) with no prose paragraphs.
+- `supplementary`: Publishing back matter such as author Q&A tables, discussion questions, reading guides, and previews/advertisements. Preserved in the processed JSON with `source_documents` provenance, and excluded from narrative training by default.
+- `unknown`: Ambiguous or unclassified sections. Preserved in the processed JSON, listed in `extraction_report.unknown_sections`, flagged with an `unknown_content_role` warning during validation, and excluded from narrative training.
+
+Classification combines TOC/navigation metadata, document headings and titles, HTML structure (tables, lists, links), content characteristics, and spine position.
+
+To inspect classification counts, check `extraction_report.classification_counts` in a processed book JSON or run `novellm corpus validate --corpus-dir <path>`. To safely reprocess an existing corpus without modifying raw EPUBs, run:
+
+```bash
+python -m novellm corpus extract --corpus-dir ~/Developer/NovelLM-Corpus --force
+python -m novellm corpus validate --corpus-dir ~/Developer/NovelLM-Corpus
+```

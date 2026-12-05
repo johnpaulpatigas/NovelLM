@@ -211,3 +211,7 @@ M3.1 does not implement a Transformer, embeddings, attention, a training loop,
 an optimizer, or M3.2. It provides only token artifacts, provenance, splits, and
 batches. It does not insert boundary special tokens, pack multiple paragraphs
 into one sequence, or perform curriculum sampling.
+
+## Content-Role Filtering
+
+During `load_literary_corpus`, only chapters with `content_role == "narrative"` (or legacy chapters without `content_role`) enter dataset preparation. Chapters classified as `structural`, `supplementary`, or `unknown` are excluded by default, and their counts are recorded in `excluded_role_counts` within the dataset summary metadata.
