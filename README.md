@@ -2,9 +2,9 @@
 
 NovelLM is an educational project to build a language model from random initialization, with the long-term goal of generating original English novels. It will use a custom tokenizer, decoder-only Transformer, training pipeline, and evaluation tools. It will not use pretrained models, pretrained weights, external LLM APIs, or Hugging Face Transformers as a model implementation.
 
-## Current milestone: M2.2 — local EPUB corpus preparation
+## Current milestone: M3.1 — token dataset preparation and causal batching
 
-M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 added a neural character bigram with a 64-dimensional embedding and a linear output projection. M1.4 added deterministic splitting, mini-batch optimization, validation, scheduling, and checkpoint resume. M1.5 added a shared-data evaluation framework, JSON reports, and an honest comparison of the two bigram baselines. M2.1 added the English literary byte-tokenizer foundation. M2.2 adds local EPUB ingestion, structure-preserving extraction, validation, statistics, and an external corpus workflow. Both bigrams use only one character of context. There is no Transformer or longer-context model.
+M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 added a neural character bigram with a 64-dimensional embedding and a linear output projection. M1.4 added deterministic splitting, mini-batch optimization, validation, scheduling, and checkpoint resume. M1.5 added a shared-data evaluation framework, JSON reports, and an honest comparison of the two bigram baselines. M2.1 added the English literary byte-tokenizer foundation. M2.2 added local EPUB ingestion, structure-preserving extraction, validation, statistics, and an external corpus workflow. M2.3 added deterministic byte-level BPE merge learning. M2.4 added book-level held-out tokenizer evaluation and long-input benchmarks. M3.1 adds deterministic, provenance-preserving token datasets and causal language-model batching. The bigrams still use only one character of context, and there is still no Transformer or longer-context training loop.
 
 M2.1 establishes the tokenizer foundation for the future BPE tokenizer. It provides a complete UTF-8 byte tokenizer, all 256 byte values as stable base tokens, four reserved special tokens, deterministic token/ID mappings, versioned JSON serialization with integrity validation, original synthetic literary fixtures, and inspection commands. Encoding and decoding preserve English text exactly, including curly quotation marks, typographic apostrophes, em dashes, ellipses, whitespace, and paragraph boundaries. **M2.1 does not learn or apply BPE merges**, does not add subword compression, and does not change the M1 character models. The tokenizer design is documented in [`docs/tokenizer.md`](docs/tokenizer.md).
 
@@ -444,3 +444,19 @@ python -m novellm tokenizer-evaluate-bpe
 ```
 
 See [docs/tokenizer.md](docs/tokenizer.md) for the BPE algorithm, boundary preservation, serialization format, and evaluation metrics.
+
+## M3.1: Token dataset preparation and causal batching
+
+M3.1 converts the processed literary corpus and the selected BPE-2048 tokenizer into a deterministic token dataset for the future Transformer. It preserves book, chapter, and paragraph provenance; uses independent paragraphs as the default training unit; prevents chapter or book leakage; and yields causal input/target batches with explicit padding masks. It does not train a model, add a Transformer, or implement M3.2.
+
+```sh
+python -m novellm prepare-dataset
+python -m novellm inspect-dataset
+python -m novellm validate-dataset
+```
+
+Datasets are written outside Git under `~/Developer/NovelLM-Corpus/datasets/bpe-2048/` as `manifest.json`, `train/`, and `validation/` artifacts. Token counts, split assignments, source hashes, tokenizer hashes, and a canonical manifest integrity digest are recorded without storing novel text in reports. Preparation refuses to replace an existing dataset unless `--overwrite` is supplied, and loading rejects corrupt or incompatible artifacts.
+
+The default context length is 128 tokens with disjoint paragraph windows. Short paragraphs are padded only when a batch is collated; `attention_mask` marks real inputs and `loss_mask` excludes padding from the future loss. No EOS or separator token is invented. Chapter-level splitting is the default; `--split-strategy book` assigns whole books. Batch shuffling is deterministic per seed and epoch, and the final incomplete batch is retained unless `drop_last=True` is requested. `TokenBatch.to_torch()` supports CPU and optional Apple Silicon MPS tensors.
+
+See [docs/dataset-preparation.md](docs/dataset-preparation.md) for the artifact format, provenance rules, windowing and dropped-token accounting, batching API, and validation checks.
