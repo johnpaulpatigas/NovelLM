@@ -311,6 +311,7 @@ class TransformerTrainingEngine:
         train_loss = loss_sum / float(total_tokens)
         if not math.isfinite(train_loss):
             raise FloatingPointError("Training produced a non-finite mean loss.")
+        duration = time.perf_counter() - started_at
         return {
             "train_loss": train_loss,
             "train_perplexity": safe_perplexity(train_loss),
@@ -318,7 +319,8 @@ class TransformerTrainingEngine:
             "grad_norm": float(grad_norm_tensor.detach().cpu().item()),
             "learning_rate": learning_rate,
             "micro_batches": len(group),
-            "duration_seconds": time.perf_counter() - started_at,
+            "duration_seconds": duration,
+            "tokens_per_second": float(total_tokens) / max(duration, 1e-9),
         }
 
     def evaluate(
@@ -447,6 +449,7 @@ class TransformerTrainingEngine:
                         "valid_target_tokens": update["valid_target_tokens"],
                         "micro_batches": update["micro_batches"],
                         "tokens_seen": self.progress["tokens_seen"],
+                        "tokens_per_second": update["tokens_per_second"],
                         "epoch_elapsed_seconds": self.progress[
                             "epoch_duration_seconds"
                         ],
@@ -478,7 +481,8 @@ class TransformerTrainingEngine:
             )
             validation = self.evaluate()
             best = self.progress["best_validation_loss"]
-            if best is None or validation["loss"] < best:
+            is_best = best is None or validation["loss"] < best
+            if is_best:
                 self.progress["best_validation_loss"] = validation["loss"]
                 best = validation["loss"]
 
@@ -508,6 +512,8 @@ class TransformerTrainingEngine:
             self.progress["epoch_train_tokens"] = 0
             self.progress["epoch_duration_seconds"] = 0.0
             self.save_checkpoint()
+            if is_best:
+                self.save_checkpoint(Path(self.config.checkpoint_dir) / "best.pt")
 
         self.save_checkpoint()
         return records
