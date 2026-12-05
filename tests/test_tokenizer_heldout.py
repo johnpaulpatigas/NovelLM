@@ -17,6 +17,7 @@ from novellm.tokenizer.heldout import (
     evaluate_literary_fixtures,
     evaluate_tokenizer_detailed,
     extract_book_paragraphs,
+    extract_book_paragraphs_with_stats,
     run_heldout_experiment,
     verify_serialization_consistency,
 )
@@ -159,3 +160,63 @@ def test_long_input_benchmark_reproducible_and_exact() -> None:
     )
     assert bench["workloads"]["small"]["tokenizers"]["bpe-275"]["round_trip_exact"] is True
     assert bench["workloads"]["medium"]["tokenizers"]["bpe-275"]["round_trip_exact"] is True
+
+
+def test_extract_book_paragraphs_narrative_only_and_legacy_roles() -> None:
+    book = {
+        "book_id": "book-roles",
+        "chapters": [
+            {
+                "chapter_index": 0,
+                "content_role": "structural",
+                "paragraphs": [{"text": "Table of Contents"}],
+            },
+            {
+                "chapter_index": 1,
+                "content_role": "narrative",
+                "paragraphs": [{"text": "First narrative paragraph."}, {"text": "Second narrative paragraph."}],
+            },
+            {
+                "chapter_index": 2,
+                "content_role": "supplementary",
+                "paragraphs": [{"text": "Author's Note"}],
+            },
+            {
+                "chapter_index": 3,
+                # Legacy chapter without content_role -> treated as narrative
+                "paragraphs": ["Legacy string paragraph.", {"text": "Legacy dict paragraph."}],
+            },
+            {
+                "chapter_index": 4,
+                "content_role": "unknown",
+                "paragraphs": [{"text": "Unknown section"}],
+            },
+            {
+                "chapter_index": 5,
+                "content_role": "narrative",
+                "paragraphs": [{"text": "Final narrative paragraph."}],
+            },
+        ],
+    }
+
+    paragraphs, included_chapters, para_count = extract_book_paragraphs(book)
+    assert paragraphs == [
+        "First narrative paragraph.",
+        "Second narrative paragraph.",
+        "Legacy string paragraph.",
+        "Legacy dict paragraph.",
+        "Final narrative paragraph.",
+    ]
+    assert included_chapters == 3
+    assert para_count == 5
+
+    stats = extract_book_paragraphs_with_stats(book)
+    assert stats.total_chapters == 6
+    assert stats.included_chapters == 3
+    assert stats.excluded_chapters == 3
+    assert stats.excluded_chapters_by_role == {
+        "structural": 1,
+        "supplementary": 1,
+        "unknown": 1,
+    }
+    assert stats.paragraph_count == 5

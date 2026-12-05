@@ -1,7 +1,9 @@
 """Book-level held-out evaluation, serialization verification, and literary fixtures."""
 
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
+import statistics
 import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -59,17 +61,54 @@ EXPANDED_LITERARY_FIXTURES: Tuple[Tuple[str, str], ...] = (
 )
 
 
-def extract_book_paragraphs(book_record: Dict[str, Any]) -> Tuple[List[str], int, int]:
-    """Extract paragraphs in chapter order from a processed book record."""
+@dataclass(frozen=True)
+class BookParagraphExtractionResult:
+    """Extracted narrative paragraphs and chapter role counts for a processed book."""
+
+    paragraphs: List[str]
+    total_chapters: int
+    included_chapters: int
+    excluded_chapters: int
+    excluded_chapters_by_role: Dict[str, int]
+    paragraph_count: int
+
+
+def extract_book_paragraphs_with_stats(
+    book_record: Dict[str, Any],
+) -> BookParagraphExtractionResult:
+    """Extract narrative paragraphs in chapter order with role-filtering statistics."""
     paragraphs: List[str] = []
     chapters = book_record.get("chapters", [])
+    included_chapters = 0
+    excluded_by_role: Counter = Counter()
+
     for chapter in chapters:
+        role = chapter.get("content_role", "narrative")
+        if role != "narrative":
+            excluded_by_role[str(role)] += 1
+            continue
+        included_chapters += 1
         for paragraph in chapter.get("paragraphs", []):
             if isinstance(paragraph, dict):
                 paragraphs.append(paragraph["text"])
             else:
                 paragraphs.append(paragraph)
-    return paragraphs, len(chapters), len(paragraphs)
+
+    excluded_chapters = sum(excluded_by_role.values())
+    return BookParagraphExtractionResult(
+        paragraphs=paragraphs,
+        total_chapters=len(chapters),
+        included_chapters=included_chapters,
+        excluded_chapters=excluded_chapters,
+        excluded_chapters_by_role=dict(sorted(excluded_by_role.items())),
+        paragraph_count=len(paragraphs),
+    )
+
+
+def extract_book_paragraphs(book_record: Dict[str, Any]) -> Tuple[List[str], int, int]:
+    """Extract narrative paragraphs in chapter order from a processed book record."""
+    result = extract_book_paragraphs_with_stats(book_record)
+    return result.paragraphs, result.included_chapters, result.paragraph_count
 
 
 def evaluate_tokenizer_detailed(
