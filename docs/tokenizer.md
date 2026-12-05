@@ -332,6 +332,7 @@ BPE is a compression and vocabulary-learning component, not a language model. By
 
 - **Base representation**: UTF-8 bytes (`0`–`255`) with reserved special tokens (`256`–`259`).
 - **Paragraph-independent training**: Each paragraph from the M2.2 processed corpus is encoded independently. Merges never cross paragraph, chapter, or book boundaries.
+- **Narrative-only corpus loading**: `load_corpus_paragraphs()` includes only chapters with `content_role == "narrative"` (excluding `structural`, `supplementary`, and `unknown` chapters) so BPE vocabulary matches the narrative text used for dataset preparation. Legacy chapters without a `content_role` field are treated as `narrative` for backward compatibility.
 - **Pair selection**: At each step, the most frequent eligible pair with count `>= min_frequency` is selected. Ties are broken deterministically by lexicographic `(left_id, right_id)` order.
 - **ID assignment**: The first learned merge receives ID `260` (immediately after the 4 special tokens), and each subsequent merge receives `260 + rank`.
 - **Encoding & decoding**: `BPETokenizer.encode(text)` converts text to UTF-8 bytes and applies learned merges in trained rank order. `BPETokenizer.decode(token_ids)` reconstructs the exact original UTF-8 bytes.

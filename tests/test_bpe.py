@@ -1,5 +1,6 @@
 """Tests for M2.3 byte-level BPE merge learning, serialization, and evaluation."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -18,6 +19,10 @@ from novellm.tokenizer import (
     tokenizer_from_dict,
     tokenizer_to_dict,
     train_bpe,
+)
+from novellm.tokenizer.bpe_trainer import (
+    load_corpus_paragraphs,
+    train_bpe_from_corpus,
 )
 
 
@@ -132,3 +137,134 @@ def test_compare_tokenizers_and_cli(tmp_path: Path) -> None:
     assert comparison["results"][1]["tokenizer_type"] == "bpe"
     assert comparison["results"][1]["compression_ratio_vs_byte"] >= 1.0
     assert comparison["results"][1]["round_trip_failures"] == 0
+
+
+def _write_mixed_role_corpus(corpus_dir: Path) -> str:
+    raw_dir = corpus_dir / "raw"
+    processed_dir = corpus_dir / "processed"
+    metadata_dir = corpus_dir / "metadata"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    metadata_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_file = raw_dir / "book1.txt"
+    raw_file.write_text("raw source text", encoding="utf-8")
+    raw_sha256 = hashlib.sha256(raw_file.read_bytes()).hexdigest()
+
+    book_payload = {
+        "schema_version": 1,
+        "book_id": "book-1",
+        "metadata": {"title": "Mixed Role Novel"},
+        "source": {
+            "filename": "book1.txt",
+            "sha256": raw_sha256,
+        },
+        "chapters": [
+            {
+                "chapter_id": "ch-1",
+                "content_role": "structural",
+                "paragraphs": [
+                    {"text": "STRUCTURAL_ZZZZ TABLE OF CONTENTS ZZZZ"},
+                ],
+            },
+            {
+                "chapter_id": "ch-2",
+                "content_role": "narrative",
+                "paragraphs": [
+                    {"text": "Narrative first paragraph."},
+                    {"text": "Narrative second paragraph."},
+                ],
+            },
+            {
+                "chapter_id": "ch-3",
+                "content_role": "supplementary",
+                "paragraphs": [
+                    {"text": "SUPPLEMENTARY_ZZZZ APPENDIX NOTES ZZZZ"},
+                ],
+            },
+            {
+                "chapter_id": "ch-4",
+                "content_role": "unknown",
+                "paragraphs": [
+                    {"text": "UNKNOWN_ZZZZ FRONTMATTER ZZZZ"},
+                ],
+            },
+            {
+                "chapter_id": "ch-5",
+                "paragraphs": [
+                    {"text": "Legacy chapter paragraph."},
+                ],
+            },
+        ],
+    }
+    (processed_dir / "book-1.json").write_text(
+        json.dumps(book_payload), encoding="utf-8"
+    )
+    manifest_payload = {
+        "schema_version": 1,
+        "books": [
+            {
+                "book_id": "book-1",
+                "processed_filename": "processed/book-1.json",
+            }
+        ],
+    }
+    (metadata_dir / "books.json").write_text(
+        json.dumps(manifest_payload), encoding="utf-8"
+    )
+    return raw_sha256
+
+
+def test_load_corpus_paragraphs_filters_to_narrative_and_legacy_only(tmp_path: Path) -> None:
+    raw_sha256 = _write_mixed_role_corpus(tmp_path)
+
+    paragraphs, provenance = load_corpus_paragraphs(corpus_dir=tmp_path)
+
+    assert paragraphs == [
+        "Narrative first paragraph.",
+        "Narrative second paragraph.",
+        "Legacy chapter paragraph.",
+    ]
+    assert provenance["source_books"] == 1
+    assert provenance["source_book_ids"] == ["book-1"]
+    assert provenance["source_sha256_hashes"] == {"book-1": raw_sha256}
+    assert provenance["source_book_titles"] == {"book-1": "Mixed Role Novel"}
+    assert provenance["content_role_filter"] == "narrative_only"
+    assert provenance["included_narrative_chapters"] == 2
+    assert provenance["excluded_chapters"] == 3
+    assert provenance["excluded_chapters_by_role"] == {
+        "structural": 1,
+        "supplementary": 1,
+        "unknown": 1,
+    }
+    assert provenance["used_paragraphs"] == 3
+
+
+def test_load_corpus_paragraphs_preserves_source_hash_verification(tmp_path: Path) -> None:
+    _write_mixed_role_corpus(tmp_path)
+    (tmp_path / "raw" / "book1.txt").write_text("tampered", encoding="utf-8")
+
+    with pytest.raises(TokenizerError, match="Source SHA-256 mismatch"):
+        load_corpus_paragraphs(corpus_dir=tmp_path)
+
+
+def test_train_bpe_from_corpus_uses_filtered_narrative_paragraphs(tmp_path: Path) -> None:
+    _write_mixed_role_corpus(tmp_path)
+
+    tokenizer, report = train_bpe_from_corpus(
+        corpus_dir=tmp_path,
+        target_vocab_size=262,
+        min_frequency=2,
+    )
+
+    assert report["training_paragraphs"] == 3
+    assert report["used_paragraphs"] == 3
+    assert report["included_narrative_chapters"] == 2
+    assert report["excluded_chapters"] == 3
+    assert report["excluded_chapters_by_role"] == {
+        "structural": 1,
+        "supplementary": 1,
+        "unknown": 1,
+    }
+    # "ZZ" appears 6 times in excluded chapters but 0 times in narrative/legacy chapters.
+    assert tokenizer.encode("ZZ") == [ord("Z"), ord("Z")]
