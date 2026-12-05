@@ -7,6 +7,13 @@ from pathlib import Path
 from novellm.data.corpus import load_corpus, load_sample_corpus
 from novellm.data.splits import prepare_character_data
 from novellm.data.vocabulary import CharacterVocabulary
+from novellm.dataset import (
+    default_dataset_dir,
+    format_dataset_summary,
+    load_prepared_dataset,
+    prepare_and_save_dataset,
+    validate_prepared_dataset,
+)
 from novellm.corpus import (
     STATISTICS_REPORT_FILENAME,
     VALIDATION_REPORT_FILENAME,
@@ -243,6 +250,50 @@ def _print_corpus_statistics(report: dict) -> None:
 
 def _corpus_directory(args: argparse.Namespace) -> Path:
     return args.corpus_dir if args.corpus_dir is not None else default_corpus_dir()
+
+
+def _dataset_tokenizer_path(args: argparse.Namespace, corpus_root: Path) -> Path:
+    if getattr(args, "tokenizer", None) is not None:
+        return Path(args.tokenizer).expanduser()
+    return corpus_root / "tokenizers" / "bpe-2048.json"
+
+
+def _dataset_directory(args: argparse.Namespace, corpus_root: Path) -> Path:
+    if getattr(args, "dataset_dir", None) is not None:
+        return Path(args.dataset_dir).expanduser()
+    tokenizer_path = _dataset_tokenizer_path(args, corpus_root)
+    return default_dataset_dir(corpus_root, tokenizer_path.stem)
+
+
+def _add_dataset_arguments(parser: argparse.ArgumentParser) -> None:
+    _add_corpus_directory_argument(parser)
+    parser.add_argument(
+        "--tokenizer",
+        type=Path,
+        default=None,
+        help="Tokenizer artifact path (defaults to <corpus-dir>/tokenizers/bpe-2048.json).",
+    )
+    parser.add_argument(
+        "--dataset-dir",
+        type=Path,
+        default=None,
+        help="Dataset artifact directory (defaults to <corpus-dir>/datasets/<tokenizer-name>).",
+    )
+
+
+def _print_dataset_validation(report: dict) -> None:
+    for check in report["checks"]:
+        print(
+            "  [{}] {}: {}".format(
+                str(check["status"]).upper(), check["name"], check["message"]
+            )
+        )
+    print("Checks: {}".format(report["check_count"]))
+    if report["warnings"]:
+        print("Warnings: {}".format(len(report["warnings"])))
+    if report["errors"]:
+        print("Errors: {}".format(len(report["errors"])))
+    print("Status: {}".format(str(report["status"]).upper()))
 
 
 def main() -> int:
@@ -501,6 +552,48 @@ def main() -> int:
     )
     _add_corpus_directory_argument(corpus_list_parser)
 
+    dataset_prepare_parser = subparsers.add_parser(
+        "prepare-dataset",
+        help="Tokenize the processed corpus into a deterministic causal dataset.",
+    )
+    _add_dataset_arguments(dataset_prepare_parser)
+    dataset_prepare_parser.add_argument(
+        "--context-length",
+        type=int,
+        default=128,
+        help="Causal context length; each stored window has context-length + 1 tokens.",
+    )
+    dataset_prepare_parser.add_argument(
+        "--split-strategy",
+        choices=("chapter", "book"),
+        default="chapter",
+        help="Assign whole chapters (default) or whole books to train/validation.",
+    )
+    dataset_prepare_parser.add_argument("--validation-fraction", type=float, default=0.1)
+    dataset_prepare_parser.add_argument("--seed", type=int, default=17)
+    dataset_prepare_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow replacing an existing non-empty dataset directory.",
+    )
+
+    dataset_inspect_parser = subparsers.add_parser(
+        "inspect-dataset",
+        help="Summarize a prepared token dataset without printing novel text.",
+    )
+    _add_dataset_arguments(dataset_inspect_parser)
+
+    dataset_validate_parser = subparsers.add_parser(
+        "validate-dataset",
+        help="Validate dataset artifacts, provenance hashes, and split leakage.",
+    )
+    _add_dataset_arguments(dataset_validate_parser)
+    dataset_validate_parser.add_argument(
+        "--skip-corpus",
+        action="store_true",
+        help="Validate artifacts and tokenizer hashes without reloading the corpus.",
+    )
+
     args = parser.parse_args()
     exit_code = 0
     try:
@@ -557,6 +650,43 @@ def main() -> int:
                     if book.get("error"):
                         print("    error: {}".format(book["error"]))
                         exit_code = 1
+        if args.command == "prepare-dataset":
+            corpus_root = _corpus_directory(args)
+            tokenizer_path = _dataset_tokenizer_path(args, corpus_root)
+            dataset_dir = _dataset_directory(args, corpus_root)
+            dataset, manifest_path = prepare_and_save_dataset(
+                corpus_root,
+                tokenizer_path,
+                dataset_dir,
+                split_strategy=args.split_strategy,
+                validation_fraction=args.validation_fraction,
+                seed=args.seed,
+                context_length=args.context_length,
+                overwrite=args.overwrite,
+            )
+            for line in format_dataset_summary(dataset):
+                print(line)
+            print("Manifest: {}".format(manifest_path))
+        elif args.command in ("inspect-dataset", "validate-dataset"):
+            corpus_root = _corpus_directory(args)
+            dataset_dir = _dataset_directory(args, corpus_root)
+            dataset = load_prepared_dataset(
+                dataset_dir,
+                verify_tokenizer=True,
+                tokenizer_path=args.tokenizer,
+            )
+            if args.command == "inspect-dataset":
+                for line in format_dataset_summary(dataset):
+                    print(line)
+            else:
+                report = validate_prepared_dataset(
+                    dataset,
+                    corpus_dir=None if args.skip_corpus else corpus_root,
+                    tokenizer_path=args.tokenizer,
+                )
+                _print_dataset_validation(report)
+                if report["status"] == "error":
+                    exit_code = 1
         if args.command == "tokenizer-info":
             _print_tokenizer_summary(ByteTokenizer())
         elif args.command == "tokenizer-encode":
