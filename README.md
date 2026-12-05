@@ -2,9 +2,9 @@
 
 NovelLM is an educational project to build a language model from random initialization, with the long-term goal of generating original English novels. It will use a custom tokenizer, decoder-only Transformer, training pipeline, and evaluation tools. It will not use pretrained models, pretrained weights, external LLM APIs, or Hugging Face Transformers as a model implementation.
 
-## Current milestone: M3.1 — token dataset preparation and causal batching
+## Current milestone: M3.3 — complete decoder-only Transformer assembly
 
-M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 added a neural character bigram with a 64-dimensional embedding and a linear output projection. M1.4 added deterministic splitting, mini-batch optimization, validation, scheduling, and checkpoint resume. M1.5 added a shared-data evaluation framework, JSON reports, and an honest comparison of the two bigram baselines. M2.1 added the English literary byte-tokenizer foundation. M2.2 added local EPUB ingestion, structure-preserving extraction, validation, statistics, and an external corpus workflow. M2.3 added deterministic byte-level BPE merge learning. M2.4 added book-level held-out tokenizer evaluation and long-input benchmarks. M3.1 adds deterministic, provenance-preserving token datasets and causal language-model batching. The bigrams still use only one character of context, and there is still no Transformer or longer-context training loop.
+M0 verified the Python development environment, Apple Silicon MPS availability, and a tiny native PyTorch training loop. M1.1 added a small synthetic sample corpus and character vocabulary. M1.2 added a statistical character bigram. M1.3 added a neural character bigram with a 64-dimensional embedding and a linear output projection. M1.4 added deterministic splitting, mini-batch optimization, validation, scheduling, and checkpoint resume. M1.5 added a shared-data evaluation framework, JSON reports, and an honest comparison of the two bigram baselines. M2.1 added the English literary byte-tokenizer foundation. M2.2 added local EPUB ingestion, structure-preserving extraction, validation, statistics, and an external corpus workflow. M2.3 added deterministic byte-level BPE merge learning. M2.4 added book-level held-out tokenizer evaluation and long-input benchmarks. M3.1 adds deterministic, provenance-preserving token datasets and causal language-model batching. M3.2 adds the decoder-only Transformer building blocks: embeddings, causal multi-head attention, feed-forward layers, layer normalization, and a Pre-LN block. M3.3 assembles those blocks into a complete, randomly initialized decoder-only language model with a final LayerNorm, a tied vocabulary projection, mask propagation, a masked causal loss helper, and parameter inspection. The bigrams still use only one character of context. The Transformer has not been trained, and there is still no optimizer, training loop, or generation interface.
 
 M2.1 establishes the tokenizer foundation for the future BPE tokenizer. It provides a complete UTF-8 byte tokenizer, all 256 byte values as stable base tokens, four reserved special tokens, deterministic token/ID mappings, versioned JSON serialization with integrity validation, original synthetic literary fixtures, and inspection commands. Encoding and decoding preserve English text exactly, including curly quotation marks, typographic apostrophes, em dashes, ellipses, whitespace, and paragraph boundaries. **M2.1 does not learn or apply BPE merges**, does not add subword compression, and does not change the M1 character models. The tokenizer design is documented in [`docs/tokenizer.md`](docs/tokenizer.md).
 
@@ -460,3 +460,21 @@ Datasets are written outside Git under `~/Developer/NovelLM-Corpus/datasets/bpe-
 The default context length is 128 tokens with disjoint paragraph windows. Short paragraphs are padded only when a batch is collated; `attention_mask` marks real inputs and `loss_mask` excludes padding from the future loss. No EOS or separator token is invented. Chapter-level splitting is the default; `--split-strategy book` assigns whole books. Batch shuffling is deterministic per seed and epoch, and the final incomplete batch is retained unless `drop_last=True` is requested. `TokenBatch.to_torch()` supports CPU and optional Apple Silicon MPS tensors.
 
 See [docs/dataset-preparation.md](docs/dataset-preparation.md) for the artifact format, provenance rules, windowing and dropped-token accounting, batching API, and validation checks.
+
+## M3.3: Complete decoder-only Transformer assembly
+
+M3.3 adds `NovelLM` in `novellm/model/language_model.py`, a complete decoder-only Transformer assembled from the M3.2 components:
+
+```text
+token IDs → token + learned positional embeddings → dropout
+          → N Pre-LN Transformer blocks → final LayerNorm
+          → vocabulary projection → raw logits
+```
+
+The default configuration keeps BPE-2048 (`vocab_size=2048`), `d_model=128`, 4 heads, `d_ff=512`, `max_seq_len=128`, and uses `n_layers=2`. It returns raw `[B, T, 2048]` logits without an internal softmax, propagates the M3.1 `attention_mask` to every block, and supports CPU and Apple MPS.
+
+The input token embedding and output projection share the same parameter object by default (weight tying), so the default model has **677,376 unique parameters** (about 2.71 MB in float32). The untied variant has 939,520. `NovelLM.parameter_summary()` reports the breakdown and confirms shared parameters are counted once. Parameter memory is not total training memory; gradients, optimizer state, activations, and attention temporaries are additional. No training benchmark is performed in this milestone.
+
+`causal_language_model_loss` computes masked next-token cross-entropy. M3.1 batches already provide shifted `target_ids`, so they must not be shifted again; raw token sequences use `logits[:, :-1, :]` against `tokens[:, 1:]`. An empty loss mask raises an error rather than returning NaN.
+
+The model is **randomly initialized and untrained**. It has no language or story-generation ability. There is no optimizer, training loop, checkpoint system, corpus training, or generation/sampling interface yet. The full architecture, weight-tying decision, initialization, mask semantics, causality tests, parameter counts, memory estimates, and CPU/MPS verification are documented in [`docs/language-model.md`](docs/language-model.md).

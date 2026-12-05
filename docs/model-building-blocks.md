@@ -15,6 +15,8 @@ Implemented in `novellm/model/`:
 - `FeedForwardNetwork` (`feedforward.py`) — position-wise GELU MLP.
 - `LayerNorm` (`normalization.py`).
 - `TransformerBlock` (`transformer_block.py`) — Pre-LN decoder block.
+- `NovelLM` (`language_model.py`) — complete M3.3 assembled model.
+- `causal_language_model_loss` (`loss.py`) — masked next-token loss helper.
 
 ## Configuration
 
@@ -24,7 +26,7 @@ The default NovelLM config is conservative for an 8 GB M1:
 from novellm.model import TransformerConfig
 
 config = TransformerConfig.for_novellm_bpe_2048()
-# vocab_size=2048, d_model=128, n_heads=4, d_ff=512, max_seq_len=128
+# vocab_size=2048, d_model=128, n_heads=4, d_ff=512, n_layers=2, max_seq_len=128
 ```
 
 `vocab_size` defaults to 2048 to match the selected BPE-2048 tokenizer. Small
@@ -101,11 +103,16 @@ Transformers.
 
 ## Scope limits
 
-Not included in M3.2:
+M3.2 itself did not assemble a full language model or run training. M3.3 builds
+the complete forward pass on these components: `NovelLM` adds token and
+positional embeddings, a configurable stack of blocks, a final LayerNorm, a
+vocabulary projection, weight tying, and a masked causal loss helper. See
+[`language-model.md`](language-model.md).
 
-- no full language model assembly
-- no output LM head / weight tying
-- no training loop or optimizer
+Still not included in M3.2 or M3.3:
+
+- no optimizer, training loop, checkpoint system, or corpus training
+- no generation or sampling interface
 - no cross-attention
 - no RoPE/ALiBi/sinusoidal positions
-- no KV cache or generation changes
+- no KV cache
