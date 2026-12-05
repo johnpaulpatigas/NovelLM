@@ -25,6 +25,8 @@ class TransformerConfig:
             ``d_model // n_heads``, so ``d_model`` must be divisible by
             ``n_heads``.
         d_ff: Width of the position-wise feed-forward hidden layer.
+        n_layers: Number of stacked Pre-LN Transformer blocks. Must be
+            positive.
         max_seq_len: Maximum supported sequence length for positional
             embeddings. Learned absolute positions cannot represent positions
             beyond this limit.
@@ -39,6 +41,7 @@ class TransformerConfig:
     d_model: int = 128
     n_heads: int = 4
     d_ff: int = 512
+    n_layers: int = 2
     max_seq_len: int = 128
     dropout: float = 0.1
     layer_norm_eps: float = 1e-5
@@ -49,6 +52,7 @@ class TransformerConfig:
         self._validate_positive_int("d_model", self.d_model)
         self._validate_positive_int("n_heads", self.n_heads)
         self._validate_positive_int("d_ff", self.d_ff)
+        self._validate_positive_int("n_layers", self.n_layers)
         self._validate_positive_int("max_seq_len", self.max_seq_len)
         self._validate_positive_int("pad_token_id", self.pad_token_id, minimum=0)
 
@@ -108,14 +112,15 @@ class TransformerConfig:
 
         The default is intentionally small for an 8 GB M1 machine:
         128-dim embeddings, 4 heads (32 dims per head), 512-dim feed-forward,
-        and 128-token maximum context length. This is a building-block config,
-        not a production or training-tuned model size.
+        2 Transformer blocks, and 128-token maximum context length. This is a
+        building-block config, not a production or training-tuned model size.
         """
         values: Dict[str, Any] = {
             "vocab_size": 2048,
             "d_model": 128,
             "n_heads": 4,
             "d_ff": 512,
+            "n_layers": 2,
             "max_seq_len": 128,
             "dropout": 0.1,
             "layer_norm_eps": 1e-5,
