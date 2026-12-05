@@ -128,6 +128,7 @@ def extract_epub(
         spine_documents,
         toc_entries,
         issues,
+        metadata=metadata,
     )
 
     if not chapters:
@@ -384,6 +385,8 @@ def _build_chapters(
     spine_documents: Sequence[Dict[str, Any]],
     toc_entries: Sequence[Dict[str, Any]],
     issues: List[Dict[str, Any]],
+    *,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], set, List[Dict[str, Any]]]:
     if not toc_entries:
         return [], set(), []
@@ -422,6 +425,7 @@ def _build_chapters(
             title,
             len(chapters) + 1,
             issues,
+            metadata=metadata,
         )
         if chapter is None:
             continue
@@ -429,6 +433,7 @@ def _build_chapters(
         for index in range(start_index, chapter["spine_end_index"]):
             if index in documents_by_index:
                 covered.add(index)
+    _propagate_supplementary_sequence(chapters, len(spine_documents))
     return chapters, covered, skipped
 
 
@@ -440,6 +445,8 @@ def _extract_chapter(
     title: Optional[str],
     chapter_number: int,
     issues: List[Dict[str, Any]],
+    *,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     document_by_index = {document["index"]: document for document in spine_documents}
     paragraphs: List[Dict[str, Any]] = []
@@ -529,19 +536,21 @@ def _extract_chapter(
             )
         )
 
-    content_role = _classify_chapter(
+    content_role, classification_reason = _classify_chapter(
         title=title,
         headings=headings,
         paragraphs=paragraphs,
         html_signals=html_signals,
         spine_start_index=start_index,
         spine_count=len(spine_documents),
+        metadata=metadata,
     )
 
     return {
         "chapter_id": "ch-{:04d}".format(chapter_number),
         "title": title,
         "content_role": content_role,
+        "classification_reason": classification_reason,
         "headings": headings,
         "source_documents": source_documents,
         "spine_start_index": start_index,
@@ -557,11 +566,33 @@ _STRUCTURAL_TITLE_RE = re.compile(
 )
 _SUPPLEMENTARY_TITLE_RE = re.compile(
     r"\b(?:reading\s+group\s+guide|discussion\s+questions?|author\s+q\s*&\s*a|"
-    r"q\s*&\s*a|about\s+the\s+author|acknowledg\w*|also\s+by|other\s+titles|"
-    r"next\s+reads|praise\s+for|preview|excerpt|advertisement|interview|"
-    r"bibliography|glossary|appendix)\b",
+    r"q\s*&\s*a|about\s+the\s+author|author\s+biography|biography|"
+    r"acknowledg\w*|permissions?|also\s+by|by\s+the\s+same\s+author|"
+    r"other\s+titles|titles\s+by|next\s+reads|praise\s+for|preview|excerpt|"
+    r"advertisement|interview|bibliography|glossary|appendix|"
+    r"list\s+of\s+characters|dramatis\s+personae)\b",
     re.IGNORECASE,
 )
+_EARLY_TITLE_PAGE_RE = re.compile(r"^\s*title(?:\s+page)?\s*$", re.IGNORECASE)
+_CHARACTER_LINE_RE = re.compile(r"^[^.:!?]{2,50}:\s+\S+")
+_PREVIEW_RESTART_TITLE_RE = re.compile(
+    r"^\s*(?:prologue|chapter\s+(?:1|one)|1|one)\s*$", re.IGNORECASE
+)
+_NARRATIVE_ENDING_TITLE_RE = re.compile(r"\b(?:epilogue|afterword)\b", re.IGNORECASE)
+
+
+def _matches_author_self_profile(
+    combined_titles: str, metadata: Optional[Dict[str, Any]]
+) -> bool:
+    if not combined_titles or not metadata:
+        return False
+    for author in metadata.get("authors") or []:
+        if not isinstance(author, str) or not author.strip():
+            continue
+        escaped = re.escape(author.strip())
+        if re.search(rf"\b{escaped}\s+on\s+{escaped}\b", combined_titles, re.IGNORECASE):
+            return True
+    return False
 
 
 def _classify_chapter(
@@ -572,40 +603,77 @@ def _classify_chapter(
     html_signals: Dict[str, Any],
     spine_start_index: int,
     spine_count: int,
-) -> str:
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str]:
     """Classify a chapter/section using title, headings, HTML structure, and position."""
     prose_paragraphs = [p for p in paragraphs if p.get("kind", "paragraph") == "paragraph"]
     word_count = sum(len(str(p.get("text", "")).split()) for p in prose_paragraphs)
     combined_titles = " ".join(
         [t for t in [title, *headings] if isinstance(t, str) and t.strip()]
     )
+    is_early_spine = spine_count > 0 and (
+        spine_start_index <= 3 or (spine_start_index / max(1, spine_count)) <= 0.15
+    )
+    is_late_spine = spine_count > 0 and (spine_start_index / max(1, spine_count)) >= 0.65
 
-    # 1. Structural: no prose paragraphs, only headings/title (e.g. PART I, PART II).
+    # 1. Explicit supplementary titles/headings (checked before structural so
+    #    link-only pages like "Reading Group Guide" are supplementary, not structural).
+    if combined_titles and _SUPPLEMENTARY_TITLE_RE.search(combined_titles):
+        return ROLE_SUPPLEMENTARY, "supplementary_title"
+    if _matches_author_self_profile(combined_titles, metadata):
+        return ROLE_SUPPLEMENTARY, "author_biography_title"
+    if is_early_spine and title and _EARLY_TITLE_PAGE_RE.search(title):
+        return ROLE_SUPPLEMENTARY, "early_title_page"
+
+    # 2. Structural: no prose paragraphs, only headings/title (e.g. PART I, PART II).
     if not prose_paragraphs:
         if combined_titles or _STRUCTURAL_TITLE_RE.search(combined_titles):
-            return ROLE_STRUCTURAL
-        return ROLE_UNKNOWN
+            return ROLE_STRUCTURAL, "structural_heading_only"
+        return ROLE_UNKNOWN, "empty_without_heading"
 
-    # 2. Supplementary: explicit publishing/back-matter signals.
-    if combined_titles and _SUPPLEMENTARY_TITLE_RE.search(combined_titles):
-        return ROLE_SUPPLEMENTARY
-
-    # Table-based Q&A or discussion-question lists, especially in back matter.
-    is_late_spine = spine_count > 0 and (spine_start_index / max(1, spine_count)) >= 0.65
+    # 3. HTML & content-pattern supplementary signals.
     question_count = sum(str(p.get("text", "")).count("?") for p in prose_paragraphs)
     if html_signals.get("has_table") and (question_count >= 2 or is_late_spine):
-        return ROLE_SUPPLEMENTARY
+        return ROLE_SUPPLEMENTARY, "table_qa_or_back_matter"
     if html_signals.get("has_list") and question_count >= 3 and is_late_spine:
-        return ROLE_SUPPLEMENTARY
+        return ROLE_SUPPLEMENTARY, "discussion_question_list"
     if html_signals.get("link_count", 0) >= 1 and word_count <= 40 and is_late_spine:
-        return ROLE_SUPPLEMENTARY
+        return ROLE_SUPPLEMENTARY, "late_link_page"
+    if len(prose_paragraphs) >= 5:
+        colon_lines = sum(
+            1 for p in prose_paragraphs if _CHARACTER_LINE_RE.match(str(p.get("text", "")))
+        )
+        if colon_lines / len(prose_paragraphs) >= 0.6:
+            return ROLE_SUPPLEMENTARY, "character_list_pattern"
 
-    # 3. Ambiguous / very short non-narrative fragments.
+    # 4. Ambiguous / very short non-narrative fragments.
     if word_count < 10 and not combined_titles:
-        return ROLE_UNKNOWN
+        return ROLE_UNKNOWN, "ambiguous_short_fragment"
 
-    # 4. Narrative prose.
-    return ROLE_NARRATIVE
+    # 5. Narrative prose.
+    return ROLE_NARRATIVE, "narrative_prose"
+
+
+def _propagate_supplementary_sequence(
+    chapters: List[Dict[str, Any]], spine_count: int
+) -> None:
+    """Propagate supplementary role to back-matter sequel previews after explicit back matter."""
+    seen_late_supplementary = False
+    for chapter in chapters:
+        role = chapter.get("content_role")
+        start_idx = chapter.get("spine_start_index", 0)
+        is_late = spine_count > 0 and (start_idx / max(1, spine_count)) >= 0.55
+        if role == ROLE_SUPPLEMENTARY and is_late:
+            seen_late_supplementary = True
+            continue
+        if not seen_late_supplementary or role != ROLE_NARRATIVE:
+            continue
+        title = str(chapter.get("title") or "")
+        if _NARRATIVE_ENDING_TITLE_RE.search(title):
+            continue
+        if _PREVIEW_RESTART_TITLE_RE.search(title):
+            chapter["content_role"] = ROLE_SUPPLEMENTARY
+            chapter["classification_reason"] = "supplementary_sequence_preview"
 
 
 def _extract_document(
