@@ -304,7 +304,9 @@ reported as skipped. CPU and MPS results are not required to be bitwise equal.
   coherent English, dialogue, or narrative.
 - No optimizer, scheduler, training loop, gradient accumulation, checkpoint
   implementation, or corpus training exists yet.
-- No generation or sampling interface exists yet.
+- Autoregressive text generation is available in `novellm/generation/` and
+  `python -m novellm transformer generate` (see [`text-generation.md`](text-generation.md)),
+  but a randomly initialized or untrained model will still produce incoherent output.
 - Learned absolute positional embeddings cannot represent positions beyond
   `max_seq_len` (128 in the default config).
 - There is no KV cache, sliding-window attention, or long-context mechanism.

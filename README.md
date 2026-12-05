@@ -490,3 +490,12 @@ M3.4 adds the reusable training and validation engine for `NovelLM` in `novellm/
 - CLI integration under `novellm transformer {train,resume,evaluate,inspect-config,inspect-checkpoint}` (`novellm/__main__.py`).
 
 See [`docs/transformer-training.md`](docs/transformer-training.md) for full details, padding/tied-weight policy, and verification status.
+
+## M3.5: Autoregressive text generation
+
+M3.5 adds autoregressive text generation for trained `NovelLM` Transformer checkpoints in `novellm/generation/`:
+- Validated generation configuration (`GenerationConfig`) and isolated seeded sampling (`sample_next_token` with temperature, top-k, greedy decoding, and non-finite logit guards).
+- Autoregressive decoding (`generate_text`) with `torch.no_grad()`, `eval()`/mode restoration, sliding `max_seq_len` context-window handling, padding masking, and optional `<|eos|>` stopping.
+- CLI integration under `python -m novellm transformer generate`.
+
+Generation capability does not mean the model has learned literary writing; a randomly initialized or untrained model will produce incoherent output. See [`docs/text-generation.md`](docs/text-generation.md) for usage and limitations.
