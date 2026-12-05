@@ -135,5 +135,27 @@ class TransformerConfig:
             )
         return config
 
+    @classmethod
+    def for_novellm_literary_small(cls, **overrides: Any) -> "TransformerConfig":
+        """Return a literary-scale configuration for M3.6 on 8 GB M1 hardware.
+
+        Scales capacity and context beyond the M3.2 building-block default:
+        256-dim embeddings, 8 heads (32 dims per head), 1024-dim feed-forward,
+        4 Transformer blocks, and 256-token maximum context length.
+        """
+        values: Dict[str, Any] = {
+            "vocab_size": 2048,
+            "d_model": 256,
+            "n_heads": 8,
+            "d_ff": 1024,
+            "n_layers": 4,
+            "max_seq_len": 256,
+            "dropout": 0.1,
+            "layer_norm_eps": 1e-5,
+            "pad_token_id": 256,
+        }
+        values.update(overrides)
+        return cls(**values)
+
 
 DEFAULT_CONFIG = TransformerConfig.for_novellm_bpe_2048()
