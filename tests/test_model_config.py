@@ -12,6 +12,7 @@ def test_default_novellm_config_is_conservative_and_bpe_2048() -> None:
     assert config.n_heads == 4
     assert config.head_dim == 32
     assert config.d_ff == 512
+    assert config.n_layers == 2
     assert config.max_seq_len == 128
     assert config.dropout == 0.1
     assert config.layer_norm_eps == 1e-5
@@ -30,13 +31,37 @@ def test_config_allows_small_test_dimensions() -> None:
         d_model=16,
         n_heads=4,
         d_ff=32,
+        n_layers=3,
         max_seq_len=8,
         dropout=0.0,
         layer_norm_eps=1e-6,
         pad_token_id=0,
     )
     assert config.head_dim == 4
+    assert config.n_layers == 3
     assert config.to_dict()["vocab_size"] == 32
+    assert config.to_dict()["n_layers"] == 3
+
+
+def test_default_config_allows_layer_override() -> None:
+    config = TransformerConfig.for_novellm_bpe_2048(n_layers=4)
+    assert config.n_layers == 4
+    assert config.vocab_size == 2048
+
+
+@pytest.mark.parametrize("n_layers", [0, -1, 1.5, True])
+def test_config_rejects_invalid_layer_counts(n_layers) -> None:
+    with pytest.raises(ValueError, match="n_layers"):
+        TransformerConfig(
+            vocab_size=32,
+            d_model=16,
+            n_heads=4,
+            d_ff=32,
+            n_layers=n_layers,
+            max_seq_len=8,
+            dropout=0.0,
+            pad_token_id=0,
+        )
 
 
 @pytest.mark.parametrize(
@@ -46,6 +71,7 @@ def test_config_allows_small_test_dimensions() -> None:
         ({"d_model": 0}, "d_model"),
         ({"n_heads": 0}, "n_heads"),
         ({"d_ff": 0}, "d_ff"),
+        ({"n_layers": 0}, "n_layers"),
         ({"max_seq_len": 0}, "max_seq_len"),
         ({"pad_token_id": -1}, "pad_token_id"),
         ({"d_model": 15, "n_heads": 4}, "divisible"),
