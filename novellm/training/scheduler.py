@@ -7,8 +7,6 @@ class so its state format and step semantics are explicit and easy to test.
 
 from __future__ import annotations
 
-from __future__ import annotations
-
 import math
 from typing import Any, Dict, List
 

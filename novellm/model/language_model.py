@@ -52,9 +52,11 @@ class NovelLM(nn.Module):
         ``padding_idx``, so the padding row is initialized to zeros and its
         embedding-path gradient is suppressed. With weight tying enabled, the
         shared row can still receive a gradient through the vocabulary
-        projection; a future training loop should re-zero that row after each
-        update if a strictly zero padding vector is required. This milestone
-        only exercises the forward pass and does not update any parameter.
+        projection. The M3.4 training engine intentionally does **not** re-zero
+        that row after an update: padding is already excluded structurally by
+        the attention key mask and the target loss mask, and silently mutating
+        one row of a tied weight would make the optimizer state inconsistent
+        with the parameters. The tie itself is never broken by training.
     """
 
     def __init__(self, config: TransformerConfig, *, tie_weights: bool = True):
