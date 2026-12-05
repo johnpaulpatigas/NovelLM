@@ -305,3 +305,17 @@ def test_fully_masked_rows_produce_finite_logits() -> None:
     ids = torch.tensor([[1, 2, 3, 4]])
     logits = model(ids, attention_mask=torch.zeros_like(ids))
     assert torch.isfinite(logits).all()
+
+
+def test_fully_masked_rows_backward_produces_finite_gradients() -> None:
+    """Regression: fully masked attention rows must not poison model backward."""
+    torch.manual_seed(0)
+    config = small_config()
+    model = NovelLM(config)
+    ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+    logits = model(ids, attention_mask=torch.zeros_like(ids))
+    assert torch.isfinite(logits).all()
+    logits.pow(2).sum().backward()
+    for name, parameter in model.named_parameters():
+        assert parameter.grad is not None, name
+        assert torch.isfinite(parameter.grad).all(), name

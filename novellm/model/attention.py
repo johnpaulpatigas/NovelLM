@@ -189,19 +189,29 @@ class CausalSelfAttention(nn.Module):
         if extra is not None:
             keep = keep & extra
 
-        masked_scores = scores.masked_fill(~keep.squeeze(1), float("-inf"))
+        allowed = keep.squeeze(1)
+        masked_scores = scores.masked_fill(~allowed, float("-inf"))
         # Numerical stability: subtract max over allowed positions.
         max_scores = masked_scores.max(dim=-1, keepdim=True).values
         max_scores = torch.where(
             torch.isfinite(max_scores), max_scores, torch.zeros_like(max_scores)
         )
         stabilized = masked_scores - max_scores
+        # A query row with no allowed keys would otherwise run softmax over an
+        # all -inf row. ``torch.where`` can hide the resulting NaNs from the
+        # forward output, but the softmax backward pass still produces non-finite
+        # gradients (NaN * 0). Replace the scores of fully masked rows with a
+        # finite constant before softmax, then zero those rows below. The
+        # resulting zeros and their gradients remain finite.
+        row_has_allowed = allowed.any(dim=-1, keepdim=True)
+        stabilized = torch.where(
+            row_has_allowed, stabilized, torch.zeros_like(stabilized)
+        )
         attention_weights = torch.softmax(stabilized, dim=-1)
-        # Fully masked query rows (e.g. pathological all-pad masks) would
-        # otherwise produce NaNs from softmax(-inf,...,-inf). They carry no
-        # information and should contribute zeros.
+        # Fully masked query rows (e.g. pathological all-pad masks) carry no
+        # information and should contribute exactly zero.
         attention_weights = torch.where(
-            keep.squeeze(1), attention_weights, torch.zeros_like(attention_weights)
+            allowed, attention_weights, torch.zeros_like(attention_weights)
         )
         attention_weights = self.dropout(attention_weights)
 

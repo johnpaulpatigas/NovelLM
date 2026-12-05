@@ -85,6 +85,70 @@ def test_attention_gradients_flow() -> None:
     assert x.grad.abs().sum() > 0
 
 
+def test_fully_masked_rows_produce_zero_weights_and_finite_gradients() -> None:
+    """Regression: softmax over an all -inf row must not poison backward."""
+    torch.manual_seed(0)
+    attn = CausalSelfAttention(dropout=0.0)
+    q = torch.randn(2, 4, 8, requires_grad=True)
+    k = torch.randn(2, 4, 8, requires_grad=True)
+    v = torch.randn(2, 4, 8, requires_grad=True)
+    fully_masked = torch.zeros(2, 4, dtype=torch.long)
+
+    out, weights = attn(q, k, v, attention_mask=fully_masked, return_attention=True)
+    assert torch.isfinite(out).all()
+    assert weights is not None
+    assert torch.allclose(weights, torch.zeros_like(weights), atol=1e-7)
+
+    out.pow(2).sum().backward()
+    for name, tensor in (("q", q), ("k", k), ("v", v)):
+        assert tensor.grad is not None, name
+        assert torch.isfinite(tensor.grad).all(), name
+
+
+def test_mixed_fully_masked_rows_have_finite_gradients() -> None:
+    torch.manual_seed(0)
+    attn = CausalSelfAttention(dropout=0.0)
+    q = torch.randn(1, 4, 8, requires_grad=True)
+    k = torch.randn(1, 4, 8, requires_grad=True)
+    v = torch.randn(1, 4, 8, requires_grad=True)
+    # Rows 0 and 2 allow no keys; rows 1 and 3 allow ordinary causal keys.
+    mask = torch.ones(1, 4, 4, dtype=torch.bool)
+    mask[:, 0, :] = False
+    mask[:, 2, :] = False
+
+    out, weights = attn(q, k, v, attention_mask=mask, return_attention=True)
+    assert torch.isfinite(out).all()
+    assert weights is not None
+    assert torch.allclose(weights[:, 0], torch.zeros_like(weights[:, 0]), atol=1e-7)
+    assert torch.allclose(weights[:, 2], torch.zeros_like(weights[:, 2]), atol=1e-7)
+    assert torch.allclose(weights.sum(dim=-1)[0, 1], torch.tensor(1.0), atol=1e-6)
+    assert torch.allclose(weights.sum(dim=-1)[0, 3], torch.tensor(1.0), atol=1e-6)
+
+    out.pow(2).sum().backward()
+    for name, tensor in (("q", q), ("k", k), ("v", v)):
+        assert tensor.grad is not None, name
+        assert torch.isfinite(tensor.grad).all(), name
+
+
+def test_multi_head_attention_fully_masked_rows_have_finite_gradients() -> None:
+    torch.manual_seed(0)
+    mha = MultiHeadCausalSelfAttention(d_model=16, n_heads=4, dropout=0.0)
+    x = torch.randn(2, 5, 16, requires_grad=True)
+    fully_masked = torch.zeros(2, 5, dtype=torch.long)
+
+    out, weights = mha(x, attention_mask=fully_masked, return_attention=True)
+    assert torch.isfinite(out).all()
+    assert weights is not None
+    assert torch.allclose(weights, torch.zeros_like(weights), atol=1e-7)
+
+    out.pow(2).sum().backward()
+    assert x.grad is not None
+    assert torch.isfinite(x.grad).all()
+    for name, parameter in mha.named_parameters():
+        assert parameter.grad is not None, name
+        assert torch.isfinite(parameter.grad).all(), name
+
+
 def test_attention_numerical_stability_with_large_values() -> None:
     attn = CausalSelfAttention(dropout=0.0)
     x = torch.ones(1, 3, 4) * 1000.0
