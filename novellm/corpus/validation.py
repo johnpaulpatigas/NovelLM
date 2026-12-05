@@ -6,8 +6,13 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from novellm.corpus.io import CorpusError, utc_now_iso
 from novellm.corpus.models import (
+    CONTENT_ROLES,
     ERROR,
     INFO,
+    ROLE_NARRATIVE,
+    ROLE_STRUCTURAL,
+    ROLE_SUPPLEMENTARY,
+    ROLE_UNKNOWN,
     SCHEMA_VERSION,
     WARNING,
     issue_status,
@@ -183,6 +188,26 @@ def _validate_content(
             continue
         chapter_id = str(chapter.get("chapter_id") or "ch-{:04d}".format(chapter_index))
         location = "chapter:{}".format(chapter_id)
+        content_role = chapter.get("content_role", ROLE_NARRATIVE)
+        if content_role not in CONTENT_ROLES:
+            issues.append(
+                make_issue(
+                    ERROR,
+                    "invalid_content_role",
+                    "Invalid content_role {!r}.".format(content_role),
+                    location=location,
+                )
+            )
+            content_role = ROLE_UNKNOWN
+        elif content_role == ROLE_UNKNOWN:
+            issues.append(
+                make_issue(
+                    WARNING,
+                    "unknown_content_role",
+                    "Section could not be confidently classified and requires review.",
+                    location=location,
+                )
+            )
         if chapter_id in chapter_ids:
             issues.append(
                 make_issue(ERROR, "duplicate_chapter_id", "Duplicate chapter ID.", location=location)
@@ -248,9 +273,10 @@ def _validate_content(
             )
             continue
         if not paragraphs:
-            issues.append(
-                make_issue(ERROR, "empty_chapter", "Chapter contains no paragraphs.", location=location)
-            )
+            if content_role not in (ROLE_STRUCTURAL, ROLE_SUPPLEMENTARY):
+                issues.append(
+                    make_issue(ERROR, "empty_chapter", "Chapter contains no paragraphs.", location=location)
+                )
             continue
         _validate_paragraphs(
             paragraphs,
@@ -259,7 +285,7 @@ def _validate_content(
             long_paragraph_characters=long_paragraph_characters,
         )
         words = sum(_word_count(paragraph) for paragraph in paragraphs if isinstance(paragraph, Mapping))
-        if words < short_chapter_words:
+        if content_role == ROLE_NARRATIVE and words < short_chapter_words:
             issues.append(
                 make_issue(
                     WARNING,

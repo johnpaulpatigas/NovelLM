@@ -12,6 +12,12 @@ WARNING = "warning"
 INFO = "info"
 SEVERITIES = (ERROR, WARNING, INFO)
 
+ROLE_NARRATIVE = "narrative"
+ROLE_STRUCTURAL = "structural"
+ROLE_SUPPLEMENTARY = "supplementary"
+ROLE_UNKNOWN = "unknown"
+CONTENT_ROLES = (ROLE_NARRATIVE, ROLE_STRUCTURAL, ROLE_SUPPLEMENTARY, ROLE_UNKNOWN)
+
 WORD_TOKENIZATION_METHOD = (
     "Unicode letters with internal apostrophes or hyphens; statistics lowercase "
     "word forms; digits and standalone punctuation are not words"

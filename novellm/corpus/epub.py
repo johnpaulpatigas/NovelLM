@@ -17,6 +17,10 @@ from novellm.corpus.models import (
     INFO,
     PROCESSOR_NAME,
     PROCESSOR_VERSION,
+    ROLE_NARRATIVE,
+    ROLE_STRUCTURAL,
+    ROLE_SUPPLEMENTARY,
+    ROLE_UNKNOWN,
     SCHEMA_VERSION,
     WARNING,
     WORD_TOKENIZATION_METHOD,
@@ -24,7 +28,8 @@ from novellm.corpus.models import (
 )
 
 _HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
-_BLOCK_TAGS = _HEADING_TAGS + ("p", "blockquote")
+_TEXT_BLOCK_TAGS = ("p", "blockquote", "li", "td", "th", "dt", "dd", "caption", "pre")
+_BLOCK_TAGS = _HEADING_TAGS + _TEXT_BLOCK_TAGS
 _SCENE_BREAK_RE = re.compile(
     r"^(?:[\*∗⁂❦✦✧•·※#~]\s*){2,}$|^(?:—\s*){3,}$"
 )
@@ -152,6 +157,18 @@ def extract_epub(
         if issue.get("code") == "missing_toc_document" and issue.get("location")
     ]
 
+    classification_counts = {
+        ROLE_NARRATIVE: sum(1 for c in chapters if c.get("content_role") == ROLE_NARRATIVE),
+        ROLE_STRUCTURAL: sum(1 for c in chapters if c.get("content_role") == ROLE_STRUCTURAL),
+        ROLE_SUPPLEMENTARY: sum(1 for c in chapters if c.get("content_role") == ROLE_SUPPLEMENTARY),
+        ROLE_UNKNOWN: sum(1 for c in chapters if c.get("content_role") == ROLE_UNKNOWN),
+    }
+    unknown_sections = [
+        {"chapter_id": c.get("chapter_id"), "title": c.get("title"), "source_documents": c.get("source_documents")}
+        for c in chapters
+        if c.get("content_role") == ROLE_UNKNOWN
+    ]
+
     issue_status = _status_from_issues(issues)
     report = {
         "status": issue_status,
@@ -160,6 +177,8 @@ def extract_epub(
         "spine_document_count": len(spine_documents),
         "toc_entry_count": len(toc_entries),
         "chapter_count": len(chapters),
+        "classification_counts": classification_counts,
+        "unknown_sections": unknown_sections,
         "covered_document_count": len(covered),
         "skipped_documents": _dedupe_by_document(skipped),
         "missing_documents": sorted(set(str(item) for item in missing_documents if item)),
@@ -430,6 +449,7 @@ def _extract_chapter(
     parse_failed = False
     last_index = start_index - 1
 
+    html_signals: Dict[str, Any] = {"has_table": False, "has_list": False, "link_count": 0}
     for index in range(start_index, end_index):
         document = document_by_index.get(index)
         if document is None:
@@ -441,9 +461,12 @@ def _extract_chapter(
         source_documents.append(document["name"])
         last_index = index
         try:
-            document_paragraphs, document_headings, document_breaks = _extract_document(
+            document_paragraphs, document_headings, document_breaks, doc_signals = _extract_document(
                 document["item"].get_content(), len(paragraphs)
             )
+            html_signals["has_table"] = html_signals["has_table"] or doc_signals["has_table"]
+            html_signals["has_list"] = html_signals["has_list"] or doc_signals["has_list"]
+            html_signals["link_count"] += doc_signals["link_count"]
         except Exception as exc:
             parse_failed = True
             issues.append(
@@ -506,9 +529,19 @@ def _extract_chapter(
             )
         )
 
+    content_role = _classify_chapter(
+        title=title,
+        headings=headings,
+        paragraphs=paragraphs,
+        html_signals=html_signals,
+        spine_start_index=start_index,
+        spine_count=len(spine_documents),
+    )
+
     return {
         "chapter_id": "ch-{:04d}".format(chapter_number),
         "title": title,
+        "content_role": content_role,
         "headings": headings,
         "source_documents": source_documents,
         "spine_start_index": start_index,
@@ -518,21 +551,88 @@ def _extract_chapter(
     }
 
 
+_STRUCTURAL_TITLE_RE = re.compile(
+    r"^\s*(?:part|book|volume|act|section)\b|^\s*[IVXLCDM]+\.?\s*$",
+    re.IGNORECASE,
+)
+_SUPPLEMENTARY_TITLE_RE = re.compile(
+    r"\b(?:reading\s+group\s+guide|discussion\s+questions?|author\s+q\s*&\s*a|"
+    r"q\s*&\s*a|about\s+the\s+author|acknowledg\w*|also\s+by|other\s+titles|"
+    r"next\s+reads|praise\s+for|preview|excerpt|advertisement|interview|"
+    r"bibliography|glossary|appendix)\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_chapter(
+    *,
+    title: Optional[str],
+    headings: Sequence[str],
+    paragraphs: Sequence[Dict[str, Any]],
+    html_signals: Dict[str, Any],
+    spine_start_index: int,
+    spine_count: int,
+) -> str:
+    """Classify a chapter/section using title, headings, HTML structure, and position."""
+    prose_paragraphs = [p for p in paragraphs if p.get("kind", "paragraph") == "paragraph"]
+    word_count = sum(len(str(p.get("text", "")).split()) for p in prose_paragraphs)
+    combined_titles = " ".join(
+        [t for t in [title, *headings] if isinstance(t, str) and t.strip()]
+    )
+
+    # 1. Structural: no prose paragraphs, only headings/title (e.g. PART I, PART II).
+    if not prose_paragraphs:
+        if combined_titles or _STRUCTURAL_TITLE_RE.search(combined_titles):
+            return ROLE_STRUCTURAL
+        return ROLE_UNKNOWN
+
+    # 2. Supplementary: explicit publishing/back-matter signals.
+    if combined_titles and _SUPPLEMENTARY_TITLE_RE.search(combined_titles):
+        return ROLE_SUPPLEMENTARY
+
+    # Table-based Q&A or discussion-question lists, especially in back matter.
+    is_late_spine = spine_count > 0 and (spine_start_index / max(1, spine_count)) >= 0.65
+    question_count = sum(str(p.get("text", "")).count("?") for p in prose_paragraphs)
+    if html_signals.get("has_table") and (question_count >= 2 or is_late_spine):
+        return ROLE_SUPPLEMENTARY
+    if html_signals.get("has_list") and question_count >= 3 and is_late_spine:
+        return ROLE_SUPPLEMENTARY
+    if html_signals.get("link_count", 0) >= 1 and word_count <= 40 and is_late_spine:
+        return ROLE_SUPPLEMENTARY
+
+    # 3. Ambiguous / very short non-narrative fragments.
+    if word_count < 10 and not combined_titles:
+        return ROLE_UNKNOWN
+
+    # 4. Narrative prose.
+    return ROLE_NARRATIVE
+
+
 def _extract_document(
     content: bytes, paragraph_offset: int
-) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
+) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]], Dict[str, Any]]:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", XMLParsedAsHTMLWarning)
         soup = BeautifulSoup(content, "lxml")
     body = soup.body or soup
-    for unwanted in body.find_all(["script", "style", "nav", "figure", "figcaption"]):
+    for unwanted in body.find_all(["script", "style", "nav", "figure", "figcaption", "header", "footer"]):
         unwanted.decompose()
+    for pagebreak in body.find_all(attrs={"role": "doc-pagebreak"}):
+        pagebreak.decompose()
+    for pagebreak in body.find_all(attrs={"epub:type": "pagebreak"}):
+        pagebreak.decompose()
+
+    html_signals = {
+        "has_table": bool(body.find("table")),
+        "has_list": bool(body.find(["ul", "ol"])),
+        "link_count": len(body.find_all("a")),
+    }
 
     paragraphs: List[Dict[str, Any]] = []
     headings: List[str] = []
     scene_breaks: List[Dict[str, Any]] = []
     for element in body.find_all(_BLOCK_TAGS + ("div",)):
-        if element.name in ("script", "style", "nav"):
+        if element.name in ("script", "style", "nav", "header", "footer"):
             continue
         if element.name == "div":
             if _is_scene_break_div(element):
@@ -543,11 +643,9 @@ def _extract_document(
                     }
                 )
             continue
-        if element.name == "blockquote" and element.find(["p", "blockquote"]):
+        if element.name in _TEXT_BLOCK_TAGS and element.find(_TEXT_BLOCK_TAGS):
             continue
-        if element.name == "p" and element.find_parent("p"):
-            continue
-        if element.find_parent(["script", "style", "nav"]):
+        if element.find_parent(["script", "style", "nav", "header", "footer"]):
             continue
         text, raw_text = _element_text(element)
         if not text:
@@ -564,7 +662,7 @@ def _extract_document(
                 "kind": kind,
             }
         )
-    return paragraphs, headings, scene_breaks
+    return paragraphs, headings, scene_breaks, html_signals
 
 
 def _element_text(element: Any) -> Tuple[str, str]:
