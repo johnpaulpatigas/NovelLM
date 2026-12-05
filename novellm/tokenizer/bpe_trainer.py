@@ -290,7 +290,7 @@ def load_corpus_paragraphs(
     corpus_dir: Optional[Path] = None,
     book_ids: Optional[Sequence[str]] = None,
 ) -> Tuple[List[str], Dict[str, Any]]:
-    """Load validated processed books from the M2.2 corpus and return paragraphs + provenance."""
+    """Load validated processed books from the M2.2 corpus and return narrative paragraphs + provenance."""
     root = corpus_dir if corpus_dir is not None else default_corpus_dir()
     manifest = load_manifest(root)
     manifest_books_list = manifest.get("books", [])
@@ -304,6 +304,12 @@ def load_corpus_paragraphs(
     paragraphs: List[str] = []
     source_hashes: Dict[str, str] = {}
     book_titles: Dict[str, Optional[str]] = {}
+    included_narrative_chapters = 0
+    excluded_role_counts: Dict[str, int] = {
+        "structural": 0,
+        "supplementary": 0,
+        "unknown": 0,
+    }
 
     for book_id in selected_ids:
         entry = manifest_books.get(book_id)
@@ -335,6 +341,12 @@ def load_corpus_paragraphs(
         source_hashes[book["book_id"]] = source_info["sha256"]
         book_titles[book["book_id"]] = book["metadata"].get("title")
         for chapter in book["chapters"]:
+            content_role = chapter.get("content_role", "narrative")
+            if content_role != "narrative":
+                role_key = str(content_role)
+                excluded_role_counts[role_key] = excluded_role_counts.get(role_key, 0) + 1
+                continue
+            included_narrative_chapters += 1
             for paragraph in chapter["paragraphs"]:
                 paragraphs.append(paragraph["text"])
 
@@ -343,6 +355,11 @@ def load_corpus_paragraphs(
         "source_book_ids": selected_ids,
         "source_sha256_hashes": source_hashes,
         "source_book_titles": book_titles,
+        "content_role_filter": "narrative_only",
+        "included_narrative_chapters": included_narrative_chapters,
+        "excluded_chapters": sum(excluded_role_counts.values()),
+        "excluded_chapters_by_role": excluded_role_counts,
+        "used_paragraphs": len(paragraphs),
     }
     return paragraphs, provenance
 
