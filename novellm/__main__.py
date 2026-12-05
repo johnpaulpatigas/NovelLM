@@ -70,7 +70,7 @@ from novellm.training.transformer_engine import (
 from novellm.tokenizer.benchmark import run_long_input_benchmarks
 from novellm.tokenizer.heldout import (
     load_books_for_heldout,
-    run_heldout_experiment,
+    run_leave_one_book_out_evaluation,
 )
 
 
@@ -773,7 +773,7 @@ def main() -> int:
 
     tokenizer_heldout_parser = subparsers.add_parser(
         "tokenizer-evaluate-heldout",
-        help="Run two-way book-level held-out BPE evaluation.",
+        help="Run leave-one-book-out held-out BPE evaluation across all processed books.",
     )
     _add_corpus_directory_argument(tokenizer_heldout_parser)
     tokenizer_heldout_parser.add_argument(
@@ -786,7 +786,7 @@ def main() -> int:
         "--vocab-sizes",
         type=int,
         nargs="+",
-        default=[512, 1024, 2048, 4096],
+        default=[2048, 4096],
         help="Target vocabulary sizes to train and evaluate.",
     )
     tokenizer_heldout_parser.add_argument(
@@ -1229,40 +1229,65 @@ def main() -> int:
                 if args.report_dir is not None
                 else corpus_root / "reports" / "m2.4"
             )
-            exp_a_path = report_dir / "experiment-a.json"
-            exp_b_path = report_dir / "experiment-b.json"
-            if not args.overwrite and (exp_a_path.exists() or exp_b_path.exists()):
+            summary_path = report_dir / "leave-one-out-summary.json"
+            if not args.overwrite and summary_path.exists():
                 raise ValueError(
-                    "Held-out report files already exist in {} (pass --overwrite to replace).".format(
+                    "Held-out summary report already exists in {} (pass --overwrite to replace).".format(
                         report_dir
                     )
                 )
             books = load_books_for_heldout(corpus_root)
             if len(books) < 2:
                 raise ValueError("Held-out evaluation requires at least 2 processed books.")
-            book_a, book_b = books[0], books[1]
+            if not args.overwrite:
+                for book in books:
+                    exp_path = report_dir / f"experiment-{book['book_id']}.json"
+                    if exp_path.exists():
+                        raise ValueError(
+                            "Held-out experiment report already exists: {} (pass --overwrite to replace).".format(
+                                exp_path
+                            )
+                        )
             tok_out_dir = corpus_root / "tokenizers" / "m2.4"
-            print("Running Experiment A: train={} -> eval={}".format(book_a["book_id"], book_b["book_id"]))
-            exp_a = run_heldout_experiment(
-                "experiment-a",
-                book_a,
-                book_b,
-                args.vocab_sizes,
+
+            def _report_progress(book_id: str, vocab_size: int) -> None:
+                print(
+                    "Evaluating held-out book={} vocab_size={}".format(
+                        book_id, vocab_size
+                    )
+                )
+
+            summary = run_leave_one_book_out_evaluation(
+                books=books,
+                vocab_sizes=args.vocab_sizes,
                 output_tokenizer_dir=tok_out_dir,
                 min_frequency=args.min_frequency,
+                overwrite=args.overwrite,
+                progress_callback=_report_progress,
             )
-            write_json_atomic(exp_a_path, exp_a)
-            print("Running Experiment B: train={} -> eval={}".format(book_b["book_id"], book_a["book_id"]))
-            exp_b = run_heldout_experiment(
-                "experiment-b",
-                book_b,
-                book_a,
-                args.vocab_sizes,
-                output_tokenizer_dir=tok_out_dir,
-                min_frequency=args.min_frequency,
+            for exp in summary["experiments"]:
+                eval_id = exp["evaluation_book"]["book_id"]
+                write_json_atomic(report_dir / f"experiment-{eval_id}.json", exp)
+            write_json_atomic(summary_path, summary)
+            print("Saved held-out summary report to {}".format(summary_path))
+            print(
+                "Completed {}/{} held-out experiments (failed: {}).".format(
+                    summary["successful_experiments_count"],
+                    summary["processed_books_count"],
+                    summary["failed_experiments_count"],
+                )
             )
-            write_json_atomic(exp_b_path, exp_b)
-            print("Saved held-out reports to {}".format(report_dir))
+            for vocab_key, agg in summary["aggregate_metrics"].items():
+                print(
+                    "  BPE-{}: weighted_bpt={:.4f}, mean_bpt={:.4f}, median_bpt={:.4f}, bytes={}, tokens={}".format(
+                        vocab_key,
+                        agg["byte_weighted_bytes_per_token"],
+                        agg["mean_per_book_bytes_per_token"],
+                        agg["median_per_book_bytes_per_token"],
+                        agg["total_held_out_bytes"],
+                        agg["total_held_out_tokens"],
+                    )
+                )
         elif args.command == "tokenizer-benchmark":
             corpus_root = args.corpus_dir if args.corpus_dir is not None else default_corpus_dir()
             report_path = (

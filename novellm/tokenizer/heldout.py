@@ -435,3 +435,256 @@ def load_books_for_heldout(
 ) -> List[Dict[str, Any]]:
     """Load processed books using M2.2 corpus APIs."""
     return load_processed_books(corpus_dir)
+
+
+def _merge_role_counts(
+    stats_list: Sequence[BookParagraphExtractionResult],
+) -> Dict[str, int]:
+    """Sum excluded chapter counts by role across multiple books."""
+    merged: Counter = Counter()
+    for stats in stats_list:
+        merged.update(stats.excluded_chapters_by_role)
+    return dict(sorted(merged.items()))
+
+
+def run_leave_one_book_out_experiment(
+    eval_book: Dict[str, Any],
+    train_books: Sequence[Dict[str, Any]],
+    vocab_sizes: Sequence[int],
+    output_tokenizer_dir: Optional[Path] = None,
+    min_frequency: int = 2,
+    overwrite: bool = False,
+    progress_callback: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Run a single leave-one-book-out BPE evaluation for one held-out book."""
+    eval_book_id = str(eval_book["book_id"])
+    experiment_name = f"heldout-{eval_book_id}"
+
+    eval_stats = extract_book_paragraphs_with_stats(eval_book)
+    train_stats_list = [extract_book_paragraphs_with_stats(b) for b in train_books]
+
+    train_paragraphs: List[str] = []
+    for stats in train_stats_list:
+        train_paragraphs.extend(stats.paragraphs)
+    eval_paragraphs = eval_stats.paragraphs
+
+    if not train_paragraphs:
+        raise ValueError(
+            f"No narrative paragraphs found in training books for held-out {eval_book_id}."
+        )
+    if not eval_paragraphs:
+        raise ValueError(
+            f"No narrative paragraphs found in held-out book {eval_book_id}."
+        )
+
+    baseline = ByteTokenizer()
+    baseline_train = evaluate_tokenizer_detailed(baseline, train_paragraphs)
+    baseline_eval = evaluate_tokenizer_detailed(baseline, eval_paragraphs)
+
+    train_meta = {
+        "book_ids": [str(b["book_id"]) for b in train_books],
+        "titles": [str(b.get("title", "")) for b in train_books],
+        "source_sha256s": [str(b.get("source_sha256", "")) for b in train_books],
+        "total_chapters": sum(s.total_chapters for s in train_stats_list),
+        "included_narrative_chapters": sum(s.included_chapters for s in train_stats_list),
+        "excluded_chapters": sum(s.excluded_chapters for s in train_stats_list),
+        "excluded_chapters_by_role": _merge_role_counts(train_stats_list),
+        "paragraph_count": len(train_paragraphs),
+    }
+    eval_meta = {
+        "book_id": eval_book_id,
+        "title": str(eval_book.get("title", "")),
+        "source_sha256": str(eval_book.get("source_sha256", "")),
+        "total_chapters": eval_stats.total_chapters,
+        "included_narrative_chapters": eval_stats.included_chapters,
+        "excluded_chapters": eval_stats.excluded_chapters,
+        "excluded_chapters_by_role": eval_stats.excluded_chapters_by_role,
+        "paragraph_count": eval_stats.paragraph_count,
+    }
+
+    runs: List[Dict[str, Any]] = []
+    for target_vocab in vocab_sizes:
+        if progress_callback is not None:
+            progress_callback(eval_book_id, target_vocab)
+
+        provenance = {
+            "experiment": experiment_name,
+            "held_out_book_id": eval_book_id,
+            "training_book_ids": train_meta["book_ids"],
+            "training_source_sha256s": train_meta["source_sha256s"],
+            "training_paragraph_count": len(train_paragraphs),
+        }
+        tok, train_report = train_bpe(
+            paragraphs=train_paragraphs,
+            target_vocab_size=target_vocab,
+            min_frequency=min_frequency,
+            corpus_provenance=provenance,
+        )
+
+        saved_path: Optional[str] = None
+        if output_tokenizer_dir is not None:
+            output_tokenizer_dir.mkdir(parents=True, exist_ok=True)
+            out_file = (
+                output_tokenizer_dir
+                / f"heldout-{eval_book_id}-bpe-{target_vocab}.json"
+            )
+            if out_file.exists() and not overwrite:
+                raise FileExistsError(
+                    f"Tokenizer artifact already exists (pass --overwrite to replace): {out_file}"
+                )
+            save_tokenizer(tok, out_file)
+            saved_path = str(out_file)
+
+        serialization_check = verify_serialization_consistency(
+            tok, eval_paragraphs[:25]
+        )
+        in_sample_metrics = evaluate_tokenizer_detailed(tok, train_paragraphs)
+        held_out_metrics = evaluate_tokenizer_detailed(tok, eval_paragraphs)
+        generalization = compute_generalization_metrics(
+            in_sample_metrics, held_out_metrics
+        )
+
+        runs.append(
+            {
+                "requested_vocab_size": target_vocab,
+                "actual_vocab_size": tok.vocab_size,
+                "learned_merge_count": len(tok.merges),
+                "min_frequency": min_frequency,
+                "algorithm_version": ALGORITHM_VERSION,
+                "stopping_reason": train_report.get("stopping_reason", ""),
+                "training_duration_seconds": train_report.get("duration_seconds", 0.0),
+                "saved_tokenizer_path": saved_path,
+                "serialization_verification": serialization_check,
+                "in_sample_metrics": in_sample_metrics,
+                "held_out_metrics": held_out_metrics,
+                "generalization": generalization,
+            }
+        )
+
+    return {
+        "experiment": experiment_name,
+        "status": "completed",
+        "training_books": train_meta,
+        "evaluation_book": eval_meta,
+        "baseline": {
+            "in_sample": baseline_train,
+            "held_out": baseline_eval,
+        },
+        "runs": runs,
+    }
+
+
+def _aggregate_vocab_metrics(
+    experiments: Sequence[Dict[str, Any]],
+    vocab_sizes: Sequence[int],
+) -> Dict[str, Any]:
+    """Compute byte-weighted aggregate and per-book summary metrics per vocab size."""
+    aggregates: Dict[str, Any] = {}
+    completed = [exp for exp in experiments if exp.get("status") == "completed"]
+
+    for vocab_size in vocab_sizes:
+        total_bytes = 0
+        total_tokens = 0
+        per_book_bpt: List[float] = []
+        round_trip_failures = 0
+        serialization_failures = 0
+
+        for exp in completed:
+            matching = [
+                r for r in exp.get("runs", []) if r.get("requested_vocab_size") == vocab_size
+            ]
+            if not matching:
+                continue
+            run = matching[0]
+            hm = run["held_out_metrics"]
+            total_bytes += int(hm["total_bytes"])
+            total_tokens += int(hm["total_tokens"])
+            per_book_bpt.append(float(hm["avg_bytes_per_token"]))
+            round_trip_failures += int(hm.get("round_trip_failures", 0))
+            if not run.get("serialization_verification", {}).get("passed", False):
+                serialization_failures += 1
+
+        weighted_bpt = round(total_bytes / total_tokens, 4) if total_tokens else 0.0
+        token_reduction_pct = (
+            round(100.0 * (1.0 - (total_tokens / total_bytes)), 2) if total_bytes else 0.0
+        )
+        mean_bpt = round(statistics.mean(per_book_bpt), 4) if per_book_bpt else 0.0
+        median_bpt = round(statistics.median(per_book_bpt), 4) if per_book_bpt else 0.0
+
+        aggregates[str(vocab_size)] = {
+            "requested_vocab_size": vocab_size,
+            "books_evaluated": len(per_book_bpt),
+            "total_held_out_bytes": total_bytes,
+            "total_held_out_tokens": total_tokens,
+            "byte_weighted_bytes_per_token": weighted_bpt,
+            "byte_weighted_compression_ratio": weighted_bpt,
+            "byte_weighted_token_reduction_pct": token_reduction_pct,
+            "mean_per_book_bytes_per_token": mean_bpt,
+            "median_per_book_bytes_per_token": median_bpt,
+            "total_round_trip_failures": round_trip_failures,
+            "serialization_failures": serialization_failures,
+        }
+
+    return aggregates
+
+
+def run_leave_one_book_out_evaluation(
+    books: Sequence[Dict[str, Any]],
+    vocab_sizes: Sequence[int] = (2048, 4096),
+    output_tokenizer_dir: Optional[Path] = None,
+    min_frequency: int = 2,
+    overwrite: bool = False,
+    progress_callback: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Run leave-one-book-out BPE evaluation across all processed books."""
+    if len(books) < 2:
+        raise ValueError("Held-out evaluation requires at least 2 processed books.")
+
+    experiments: List[Dict[str, Any]] = []
+    for idx, eval_book in enumerate(books):
+        eval_book_id = str(eval_book["book_id"])
+        train_books = [b for j, b in enumerate(books) if j != idx]
+        try:
+            exp = run_leave_one_book_out_experiment(
+                eval_book=eval_book,
+                train_books=train_books,
+                vocab_sizes=vocab_sizes,
+                output_tokenizer_dir=output_tokenizer_dir,
+                min_frequency=min_frequency,
+                overwrite=overwrite,
+                progress_callback=progress_callback,
+            )
+            experiments.append(exp)
+        except Exception as exc:
+            if isinstance(exc, FileExistsError):
+                raise
+            experiments.append(
+                {
+                    "experiment": f"heldout-{eval_book_id}",
+                    "status": "failed",
+                    "error": str(exc),
+                    "evaluation_book": {
+                        "book_id": eval_book_id,
+                        "title": str(eval_book.get("title", "")),
+                        "source_sha256": str(eval_book.get("source_sha256", "")),
+                    },
+                    "training_books": {
+                        "book_ids": [str(b["book_id"]) for b in train_books],
+                    },
+                    "runs": [],
+                }
+            )
+
+    successful = sum(1 for exp in experiments if exp.get("status") == "completed")
+    failed = [exp for exp in experiments if exp.get("status") != "completed"]
+
+    return {
+        "evaluation_type": "leave_one_book_out",
+        "processed_books_count": len(books),
+        "successful_experiments_count": successful,
+        "failed_experiments_count": len(failed),
+        "vocab_sizes": list(vocab_sizes),
+        "min_frequency": min_frequency,
+        "aggregate_metrics": _aggregate_vocab_metrics(experiments, vocab_sizes),
+        "experiments": experiments,
+    }
