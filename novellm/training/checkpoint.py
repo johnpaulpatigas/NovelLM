@@ -108,6 +108,8 @@ def dataset_fingerprint(dataset: PreparedDataset) -> str:
     digest.update(dataset.tokenizer.sha256.encode("utf-8"))
     digest.update(str(dataset.config.context_length).encode("ascii"))
     digest.update(str(dataset.pad_token_id).encode("ascii"))
+    digest.update(dataset.config.packing_scope.encode("ascii"))
+    digest.update(b"\x00")
     for split in (dataset.train, dataset.validation):
         digest.update(split.name.encode("ascii"))
         digest.update(len(split.sequences).to_bytes(8, byteorder="big"))

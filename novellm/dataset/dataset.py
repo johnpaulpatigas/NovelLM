@@ -41,6 +41,7 @@ SPLIT_STRATEGIES = ("chapter", "book")
 WINDOW_STRATEGIES = ("disjoint",)
 PACKING_SCOPES = ("paragraph", "chapter")
 PAD_TOKEN_TEXT = "<|pad|>"
+SEP_TOKEN_TEXT = "<|sep|>"
 TOKEN_BYTES = 4
 
 
@@ -570,10 +571,52 @@ def _manifest_format_version(config: DatasetConfig) -> int:
     return DATASET_FORMAT_VERSION
 
 
-def _stored_special_token_ids(config: DatasetConfig) -> frozenset:
-    if config.packing_scope != "chapter":
+def _tokenizer_sep_token_id(tokenizer: TokenizerReference) -> int:
+    return tokenizer.special_token_id(SEP_TOKEN_TEXT)
+
+
+def _validate_chapter_separator_preparation(
+    preparation: Mapping[str, Any], tokenizer: TokenizerReference
+) -> int:
+    """Return the tokenizer SEP ID after verifying manifest separator fields."""
+    expected_id = _tokenizer_sep_token_id(tokenizer)
+    recorded_token = preparation.get("paragraph_separator_token")
+    if recorded_token != SEP_TOKEN_TEXT:
+        raise DatasetError(
+            "sequence_preparation.paragraph_separator_token must be {!r}; "
+            "got {!r}.".format(SEP_TOKEN_TEXT, recorded_token)
+        )
+    recorded_id = preparation.get("paragraph_separator_token_id")
+    if not isinstance(recorded_id, int) or isinstance(recorded_id, bool):
+        raise DatasetError(
+            "sequence_preparation.paragraph_separator_token_id must be an integer."
+        )
+    if recorded_id != expected_id:
+        raise DatasetError(
+            "sequence_preparation.paragraph_separator_token_id is {}; "
+            "tokenizer SEP is {}.".format(recorded_id, expected_id)
+        )
+    stored_sequences = preparation.get("special_tokens_in_stored_sequences")
+    if stored_sequences != [SEP_TOKEN_TEXT]:
+        raise DatasetError(
+            "sequence_preparation.special_tokens_in_stored_sequences must be "
+            "[{!r}].".format(SEP_TOKEN_TEXT)
+        )
+    return expected_id
+
+
+def _allowed_stored_special_token_ids(
+    packing_scope: str,
+    tokenizer: TokenizerReference,
+    preparation: Optional[Mapping[str, Any]] = None,
+) -> frozenset:
+    if packing_scope != "chapter":
         return frozenset()
-    return frozenset({259})
+    if preparation is not None:
+        sep_id = _validate_chapter_separator_preparation(preparation, tokenizer)
+    else:
+        sep_id = _tokenizer_sep_token_id(tokenizer)
+    return frozenset({sep_id})
 
 
 def _records_payload(sequences: Sequence[TokenSequence]) -> bytes:
@@ -656,11 +699,12 @@ def save_prepared_dataset(
         "pad_token": PAD_TOKEN_TEXT,
     }
     if config.packing_scope == "chapter":
+        sep_token_id = _tokenizer_sep_token_id(dataset.tokenizer)
         sequence_preparation.update(
             {
-                "paragraph_separator_token": "<|sep|>",
-                "paragraph_separator_token_id": 259,
-                "special_tokens_in_stored_sequences": ["<|sep|>"],
+                "paragraph_separator_token": SEP_TOKEN_TEXT,
+                "paragraph_separator_token_id": sep_token_id,
+                "special_tokens_in_stored_sequences": [SEP_TOKEN_TEXT],
                 "special_tokens_in_text": False,
             }
         )
@@ -1236,7 +1280,9 @@ def load_prepared_dataset(
         window_strategy=str(preparation.get("window_strategy")),
         packing_scope=packing_scope,
     )
-    allowed_stored_special_ids = _stored_special_token_ids(config)
+    allowed_stored_special_ids = _allowed_stored_special_token_ids(
+        config.packing_scope, tokenizer, preparation
+    )
     if _require_int(
         preparation.get("window_tokens"), "sequence_preparation.window_tokens"
     ) != config.window_tokens:

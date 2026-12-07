@@ -490,8 +490,17 @@ def validate_prepared_dataset(
 
     token_errors: List[str] = []
     seen_windows = set()
-    allowed_stored_special_ids = (
-        frozenset({259}) if dataset.config.packing_scope == "chapter" else frozenset()
+    from novellm.dataset.dataset import _allowed_stored_special_token_ids
+
+    preparation = (
+        dataset.manifest.get("sequence_preparation")
+        if isinstance(dataset.manifest, Mapping)
+        else None
+    )
+    allowed_stored_special_ids = _allowed_stored_special_token_ids(
+        dataset.config.packing_scope,
+        dataset.tokenizer,
+        preparation if isinstance(preparation, Mapping) else None,
     )
     for split in (dataset.train, dataset.validation):
         for sequence in split.sequences:
@@ -563,12 +572,16 @@ def validate_prepared_dataset(
         count_errors.append("train sequence count")
     if statistics.get("validation_sequences") != dataset.validation.sequence_count:
         count_errors.append("validation sequence count")
-    if statistics.get("total_tokens") != (
-        dataset.train.token_count
-        + dataset.validation.token_count
-        + int(statistics.get("dropped_tokens", -1))
-    ):
-        count_errors.append("total token accounting")
+    assigned_tokens = dataset.train.token_count + dataset.validation.token_count
+    dropped_tokens = int(statistics.get("dropped_tokens", -1))
+    if dataset.config.packing_scope == "chapter":
+        packed_tokens = int(statistics.get("packed_tokens", -1))
+        if packed_tokens != assigned_tokens + dropped_tokens:
+            count_errors.append("packed token accounting")
+    else:
+        total_tokens = int(statistics.get("total_tokens", -1))
+        if total_tokens != assigned_tokens + dropped_tokens:
+            count_errors.append("total token accounting")
     _check(
         checks,
         errors,
