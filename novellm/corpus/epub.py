@@ -689,6 +689,22 @@ def _is_standalone_supplementary_marker(text: str) -> bool:
     return bool(_STANDALONE_SUPPLEMENTARY_LINE_RE.match(cleaned))
 
 
+def _author_folded_forms(author: str) -> set:
+    author = author.strip()
+    if not author:
+        return set()
+    forms = {_fold_text(author)}
+    if "," in author:
+        last, first = [part.strip() for part in author.split(",", 1)]
+        if last and first:
+            forms.add(_fold_text("{} {}".format(first, last)))
+    else:
+        parts = author.split()
+        if len(parts) >= 2:
+            forms.add(_fold_text("{} {}".format(parts[-1], " ".join(parts[:-1]))))
+    return {form for form in forms if form}
+
+
 def _paragraph_starts_with_author_name(
     text: str, metadata: Optional[Dict[str, Any]], *, require_all_caps: bool = False
 ) -> bool:
@@ -702,14 +718,45 @@ def _paragraph_starts_with_author_name(
         author = author.strip()
         if require_all_caps and stripped.startswith(author.upper()):
             return True
-        full = _fold_text(author)
-        if full and folded_prefix.startswith(full):
-            return True
+        for form in _author_folded_forms(author):
+            if folded_prefix.startswith(form):
+                return True
         parts = author.split()
-        if parts:
+        if parts and "," not in author:
             last = _fold_text(parts[-1])
             if last and re.match(r"{}\b".format(re.escape(last)), folded_prefix):
                 return True
+    return False
+
+
+def _matches_author_bibliographic_heading(
+    combined_titles: str, metadata: Optional[Dict[str, Any]]
+) -> bool:
+    if not combined_titles or not metadata:
+        return False
+    folded_titles = _fold_text(combined_titles)
+    for author in metadata.get("authors") or []:
+        if not isinstance(author, str) or not author.strip():
+            continue
+        for form in _author_folded_forms(author.strip()):
+            if folded_titles == form:
+                return True
+    return False
+
+
+def _prose_is_author_name_only(
+    prose_paragraphs: Sequence[Dict[str, Any]], metadata: Optional[Dict[str, Any]]
+) -> bool:
+    if not metadata or len(prose_paragraphs) != 1:
+        return False
+    folded_text = _fold_text(str(prose_paragraphs[0].get("text", "")))
+    if not folded_text or len(folded_text.split()) > 8:
+        return False
+    for author in metadata.get("authors") or []:
+        if not isinstance(author, str) or not author.strip():
+            continue
+        if folded_text in _author_folded_forms(author.strip()):
+            return True
     return False
 
 
@@ -993,6 +1040,10 @@ def _classify_chapter(
     if combined_titles and _SUPPLEMENTARY_TITLE_RE.search(combined_titles):
         return ROLE_SUPPLEMENTARY, "supplementary_title"
     if _matches_author_self_profile(combined_titles, metadata):
+        return ROLE_SUPPLEMENTARY, "author_biography_title"
+    if _matches_author_bibliographic_heading(combined_titles, metadata) and (
+        not prose_paragraphs or _prose_is_author_name_only(prose_paragraphs, metadata)
+    ):
         return ROLE_SUPPLEMENTARY, "author_biography_title"
     if is_early_spine and title and _EARLY_TITLE_PAGE_RE.search(title):
         return ROLE_SUPPLEMENTARY, "early_title_page"

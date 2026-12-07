@@ -12,6 +12,7 @@ from tests.fixtures.epub_factory import (
     build_epub2,
     build_epub2_drop_cap_and_roman_markers,
     build_epub2_epigraph_chapter,
+    build_epub2_epilogue_letter_author_signature,
     build_epub2_epilogue_post_story_section,
     build_epub2_epilogue_publisher_nav,
     build_epub2_single_document_chapters,
@@ -239,6 +240,32 @@ def test_drop_cap_and_roman_marker_extraction(tmp_path: Path) -> None:
         "A standalone italic aside about the harbor bells.",
         "Elowen counted the crates and waited.",
     ]
+
+
+def test_bibliographic_author_signature_classified_as_supplementary(
+    tmp_path: Path,
+) -> None:
+    source = build_epub2_epilogue_letter_author_signature(tmp_path / "signature.epub")
+    book = extract_epub(source, processed_at_utc="2026-01-01T00:00:00Z")
+
+    signature_chapters = [
+        chapter
+        for chapter in book["chapters"]
+        if chapter.get("classification_reason") == "author_biography_title"
+        and chapter.get("content_role") == ROLE_SUPPLEMENTARY
+    ]
+    assert len(signature_chapters) == 1
+    signature = signature_chapters[0]
+    assert signature["title"] == "Rivers, Morgan"
+    assert [paragraph["text"] for paragraph in signature["paragraphs"]] == [
+        "Morgan Rivers",
+    ]
+    narrative_titles = [
+        chapter["title"]
+        for chapter in book["chapters"]
+        if chapter.get("content_role") == ROLE_NARRATIVE
+    ]
+    assert narrative_titles == ["Epilogue"]
 
 
 def test_epilogue_splits_post_story_masthead_not_in_story_dateline(

@@ -288,6 +288,40 @@ def build_epub2_drop_cap_and_roman_markers(path: Path) -> Path:
     return path
 
 
+def build_epub2_epilogue_letter_author_signature(path: Path) -> Path:
+    """EPUB 2 back matter split into a bibliographic author-name signature chapter."""
+    book = epub.EpubBook()
+    book.set_identifier("urn:uuid:novellm-fixture-author-signature")
+    book.set_title("Harbor Epilogue Signature Fixture")
+    book.set_language("en")
+    book.add_author("Rivers, Morgan")
+    book.version = "2.0"
+
+    epilogue = _document(
+        book,
+        "epilogue.xhtml",
+        "Epilogue",
+        "<h1>Epilogue</h1><p>The harbor lamps burned until dawn.</p>",
+    )
+    letter = _document(
+        book,
+        "letter.xhtml",
+        "Epilogue",
+        "<p>Dear Reader,</p>"
+        "<p>Thank you for reading this invented harbor tale.</p>"
+        "<p>Warmly,</p>"
+        "<p>Morgan Rivers</p>",
+    )
+    for item in (epilogue, letter):
+        book.add_item(item)
+    book.toc = (epub.Link("epilogue.xhtml", "Epilogue", "epilogue"),)
+    book.add_item(epub.EpubNcx())
+    book.spine = [epilogue.id, letter.id]
+    epub.write_epub(str(path), book)
+    _rewrite_package_version(path, "2.0")
+    return path
+
+
 def build_epub2_epilogue_post_story_section(path: Path) -> Path:
     """EPUB 2 book exercising in-story datelines vs post-story masthead splits."""
     book = epub.EpubBook()
