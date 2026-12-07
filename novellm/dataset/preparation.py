@@ -459,8 +459,7 @@ def window_paragraph_tokens(
     one short window and padded only at batch collation time.
 
     A final remainder of exactly one token cannot form an input/target pair, so
-    it is excluded and reported as a dropped token.  No window ever crosses a
-    paragraph boundary.
+    it is excluded and reported as a dropped token.
     """
     if (
         not isinstance(context_length, int)
@@ -493,11 +492,125 @@ def window_paragraph_tokens(
     )
 
 
+def pack_chapter_paragraph_tokens(
+    paragraphs: Sequence[CorpusParagraph],
+    sep_token_id: int,
+) -> Tuple[Tuple[int, ...], List[Tuple[int, int, int]], int]:
+    """Concatenate non-empty paragraph token IDs with SEP between paragraphs.
+
+    Returns the packed stream, paragraph boundaries as
+    ``(paragraph_index, start, end)`` half-open spans in the stream, and the
+    number of separator tokens inserted.
+    """
+    if (
+        not isinstance(sep_token_id, int)
+        or isinstance(sep_token_id, bool)
+        or sep_token_id < 0
+    ):
+        raise ValueError("sep_token_id must be a non-negative integer.")
+    stream: List[int] = []
+    boundaries: List[Tuple[int, int, int]] = []
+    separator_count = 0
+    for paragraph in paragraphs:
+        if paragraph.is_empty:
+            continue
+        if paragraph.token_ids is None:
+            raise DatasetError("Chapter paragraph was not encoded.")
+        tokens = paragraph.token_ids
+        if boundaries and stream:
+            stream.append(sep_token_id)
+            separator_count += 1
+        start = len(stream)
+        stream.extend(tokens)
+        boundaries.append((paragraph.paragraph_index, start, len(stream)))
+    return tuple(stream), boundaries, separator_count
+
+
+def _paragraph_span_for_window(
+    boundaries: Sequence[Tuple[int, int, int]],
+    window_start: int,
+    window_end: int,
+) -> Tuple[int, int]:
+    first: Optional[int] = None
+    last: Optional[int] = None
+    for paragraph_index, boundary_start, boundary_end in boundaries:
+        if boundary_end <= window_start or boundary_start >= window_end:
+            continue
+        if first is None:
+            first = paragraph_index
+        last = paragraph_index
+    if first is None or last is None:
+        raise DatasetError("Window does not overlap any packed paragraph span.")
+    return first, last
+
+
+def _paragraph_for_index(
+    chapter: CorpusChapter, paragraph_index: int
+) -> CorpusParagraph:
+    for paragraph in chapter.paragraphs:
+        if paragraph.paragraph_index == paragraph_index:
+            return paragraph
+    raise DatasetError(
+        "Chapter {}/{} has no paragraph index {}.".format(
+            chapter.book_id, chapter.chapter_index, paragraph_index
+        )
+    )
+
+
+def _append_window_sequences(
+    sequences: List[TokenSequence],
+    *,
+    chapter: CorpusChapter,
+    stream: Sequence[int],
+    boundaries: Sequence[Tuple[int, int, int]],
+    plan: ParagraphWindowPlan,
+    tokenizer: TokenizerReference,
+    packing_scope: str,
+) -> None:
+    stream_offset = 0
+    for window_index, window in enumerate(plan.windows):
+        window_start = stream_offset
+        window_end = window_start + len(window)
+        stream_offset = window_end
+        start_index, end_index = _paragraph_span_for_window(
+            boundaries, window_start, window_end
+        )
+        lead = _paragraph_for_index(chapter, start_index)
+        window_count = len(plan.windows)
+        sequences.append(
+            TokenSequence(
+                sequence_id=len(sequences),
+                tokens=window,
+                book_id=chapter.book_id,
+                book_title=chapter.book_title,
+                chapter_index=chapter.chapter_index,
+                chapter_id=chapter.chapter_id,
+                chapter_title=chapter.title,
+                paragraph_index=start_index,
+                paragraph_id=lead.paragraph_id,
+                kind=lead.kind,
+                original_text_length=lead.text_length,
+                raw_text_length=lead.raw_text_length,
+                paragraph_token_count=len(stream),
+                window_index=window_index,
+                window_count=window_count,
+                tokenizer_id=tokenizer.identifier,
+                tokenizer_version=tokenizer.version,
+                packing_scope=packing_scope,
+                paragraph_start_index=start_index,
+                paragraph_end_index=end_index,
+            )
+        )
+
+
 def _build_split_sequences(
     chapters: Sequence[CorpusChapter],
     context_length: int,
     tokenizer: TokenizerReference,
     split_name: str,
+    *,
+    packing_scope: str = "paragraph",
+    sep_token_id: int,
 ) -> Tuple[DatasetSplit, Dict[str, int]]:
     sequences: List[TokenSequence] = []
     counters = {
@@ -506,8 +619,40 @@ def _build_split_sequences(
         "dropped_single_token_tokens": 0,
         "paragraphs_with_dropped_tail": 0,
         "dropped_tail_tokens": 0,
+        "separator_tokens_inserted": 0,
+        "single_token_chapters": 0,
+        "chapters_with_dropped_tail": 0,
     }
     for chapter in sorted(chapters, key=lambda item: item.key):
+        if packing_scope == "chapter":
+            for paragraph in chapter.paragraphs:
+                if paragraph.is_empty:
+                    counters["empty_paragraphs"] += 1
+            stream, boundaries, separator_count = pack_chapter_paragraph_tokens(
+                chapter.paragraphs, sep_token_id
+            )
+            if not stream:
+                continue
+            counters["separator_tokens_inserted"] += separator_count
+            plan = window_paragraph_tokens(stream, context_length)
+            if plan.single_token_excluded:
+                counters["single_token_chapters"] += 1
+                counters["dropped_single_token_tokens"] += 1
+                continue
+            if plan.dropped_tail_tokens:
+                counters["chapters_with_dropped_tail"] += 1
+                counters["dropped_tail_tokens"] += plan.dropped_tail_tokens
+            _append_window_sequences(
+                sequences,
+                chapter=chapter,
+                stream=stream,
+                boundaries=boundaries,
+                plan=plan,
+                tokenizer=tokenizer,
+                packing_scope="chapter",
+            )
+            continue
+
         for paragraph in chapter.paragraphs:
             if paragraph.is_empty:
                 counters["empty_paragraphs"] += 1
@@ -553,6 +698,9 @@ def _build_split_sequences(
                         window_count=window_count,
                         tokenizer_id=tokenizer.identifier,
                         tokenizer_version=tokenizer.version,
+                        packing_scope="paragraph",
+                        paragraph_start_index=paragraph.paragraph_index,
+                        paragraph_end_index=paragraph.paragraph_index,
                     )
                 )
     if not sequences:
@@ -608,6 +756,7 @@ def prepare_dataset(
     validation_fraction: float = 0.1,
     seed: int = 17,
     context_length: int = 128,
+    packing_scope: str = "paragraph",
     expected_vocab_size: int | None = None,
 ) -> PreparedDataset:
     """Load, tokenize, split, and describe a deterministic token dataset."""
@@ -616,6 +765,7 @@ def prepare_dataset(
         split_strategy=split_strategy,
         validation_fraction=validation_fraction,
         seed=seed,
+        packing_scope=packing_scope,
     )
     tokenizer = load_verified_tokenizer(
         tokenizer_path, expected_vocab_size=expected_vocab_size
@@ -661,11 +811,22 @@ def prepare_dataset(
             if chapter.key in validation_key_set
         )
 
+    sep_token_id = tokenizer.special_token_id(SEP_TOKEN)
     train_split, train_counts = _build_split_sequences(
-        train_chapters, config.context_length, tokenizer, "train"
+        train_chapters,
+        config.context_length,
+        tokenizer,
+        "train",
+        packing_scope=config.packing_scope,
+        sep_token_id=sep_token_id,
     )
     validation_split, validation_counts = _build_split_sequences(
-        validation_chapters, config.context_length, tokenizer, "validation"
+        validation_chapters,
+        config.context_length,
+        tokenizer,
+        "validation",
+        packing_scope=config.packing_scope,
+        sep_token_id=sep_token_id,
     )
     dropped = {
         key: train_counts[key] + validation_counts[key]
@@ -702,6 +863,7 @@ def prepare_and_save_dataset(
     validation_fraction: float = 0.1,
     seed: int = 17,
     context_length: int = 128,
+    packing_scope: str = "paragraph",
     expected_vocab_size: int | None = None,
     overwrite: bool = False,
 ) -> Tuple[PreparedDataset, Path]:
@@ -715,6 +877,7 @@ def prepare_and_save_dataset(
         validation_fraction=validation_fraction,
         seed=seed,
         context_length=context_length,
+        packing_scope=packing_scope,
         expected_vocab_size=expected_vocab_size,
     )
     manifest_path = save_prepared_dataset(

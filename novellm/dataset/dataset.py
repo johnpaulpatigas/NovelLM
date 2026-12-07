@@ -28,12 +28,18 @@ from novellm.corpus.io import (
 
 DATASET_FORMAT_NAME = "novellm-token-dataset"
 DATASET_FORMAT_VERSION = 1
+DATASET_FORMAT_VERSION_CHAPTER = 2
+SUPPORTED_DATASET_FORMAT_VERSIONS = (
+    DATASET_FORMAT_VERSION,
+    DATASET_FORMAT_VERSION_CHAPTER,
+)
 MANIFEST_FILENAME = "manifest.json"
 TOKENS_FILENAME = "tokens.bin"
 RECORDS_FILENAME = "records.jsonl"
 SPLIT_NAMES = ("train", "validation")
 SPLIT_STRATEGIES = ("chapter", "book")
 WINDOW_STRATEGIES = ("disjoint",)
+PACKING_SCOPES = ("paragraph", "chapter")
 PAD_TOKEN_TEXT = "<|pad|>"
 TOKEN_BYTES = 4
 
@@ -51,6 +57,7 @@ class DatasetConfig:
     validation_fraction: float = 0.1
     seed: int = 17
     window_strategy: str = "disjoint"
+    packing_scope: str = "paragraph"
 
     def __post_init__(self) -> None:
         if (
@@ -81,6 +88,10 @@ class DatasetConfig:
                     ", ".join(WINDOW_STRATEGIES)
                 )
             )
+        if self.packing_scope not in PACKING_SCOPES:
+            raise ValueError(
+                "packing_scope must be one of {}.".format(", ".join(PACKING_SCOPES))
+            )
 
     @property
     def window_tokens(self) -> int:
@@ -94,6 +105,7 @@ class DatasetConfig:
             "validation_fraction": float(self.validation_fraction),
             "seed": self.seed,
             "window_strategy": self.window_strategy,
+            "packing_scope": self.packing_scope,
         }
 
 
@@ -328,6 +340,9 @@ class TokenSequence:
     window_count: int
     tokenizer_id: str
     tokenizer_version: str
+    packing_scope: str = "paragraph"
+    paragraph_start_index: int = -1
+    paragraph_end_index: int = -1
 
     @property
     def token_count(self) -> int:
@@ -336,6 +351,18 @@ class TokenSequence:
     @property
     def chapter_key(self) -> Tuple[str, int]:
         return (self.book_id, self.chapter_index)
+
+    @property
+    def resolved_paragraph_start_index(self) -> int:
+        if self.paragraph_start_index >= 0:
+            return self.paragraph_start_index
+        return self.paragraph_index
+
+    @property
+    def resolved_paragraph_end_index(self) -> int:
+        if self.paragraph_end_index >= 0:
+            return self.paragraph_end_index
+        return self.paragraph_index
 
     @property
     def is_partial_window(self) -> bool:
@@ -510,7 +537,7 @@ def _write_bytes_atomic(path: Union[str, Path], payload: bytes) -> Path:
 
 
 def _sequence_record(sequence: TokenSequence, token_offset: int) -> Dict[str, Any]:
-    return {
+    record = {
         "sequence_id": sequence.sequence_id,
         "tokens_offset": token_offset,
         "token_count": sequence.token_count,
@@ -530,6 +557,23 @@ def _sequence_record(sequence: TokenSequence, token_offset: int) -> Dict[str, An
         "tokenizer_id": sequence.tokenizer_id,
         "tokenizer_version": sequence.tokenizer_version,
     }
+    if sequence.packing_scope == "chapter":
+        record["packing_scope"] = "chapter"
+        record["paragraph_start_index"] = sequence.resolved_paragraph_start_index
+        record["paragraph_end_index"] = sequence.resolved_paragraph_end_index
+    return record
+
+
+def _manifest_format_version(config: DatasetConfig) -> int:
+    if config.packing_scope == "chapter":
+        return DATASET_FORMAT_VERSION_CHAPTER
+    return DATASET_FORMAT_VERSION
+
+
+def _stored_special_token_ids(config: DatasetConfig) -> frozenset:
+    if config.packing_scope != "chapter":
+        return frozenset()
+    return frozenset({259})
 
 
 def _records_payload(sequences: Sequence[TokenSequence]) -> bytes:
@@ -600,22 +644,35 @@ def save_prepared_dataset(
         )
 
     config = dataset.config
+    format_version = _manifest_format_version(config)
+    sequence_preparation: Dict[str, Any] = {
+        "context_length": config.context_length,
+        "window_tokens": config.window_tokens,
+        "window_strategy": config.window_strategy,
+        "packing_scope": config.packing_scope,
+        "min_sequence_tokens": 2,
+        "padding_policy": "right_pad_to_longest_row_with_loss_mask",
+        "pad_token_id": dataset.pad_token_id,
+        "pad_token": PAD_TOKEN_TEXT,
+    }
+    if config.packing_scope == "chapter":
+        sequence_preparation.update(
+            {
+                "paragraph_separator_token": "<|sep|>",
+                "paragraph_separator_token_id": 259,
+                "special_tokens_in_stored_sequences": ["<|sep|>"],
+                "special_tokens_in_text": False,
+            }
+        )
+    else:
+        sequence_preparation["special_tokens_in_text"] = False
     manifest: Dict[str, Any] = {
         "format": DATASET_FORMAT_NAME,
-        "format_version": DATASET_FORMAT_VERSION,
+        "format_version": format_version,
         "created_at_utc": created_at_utc or utc_now_iso(),
         "tokenizer": dataset.tokenizer.to_dict(),
         "corpus": dict(dataset.corpus),
-        "sequence_preparation": {
-            "context_length": config.context_length,
-            "window_tokens": config.window_tokens,
-            "window_strategy": config.window_strategy,
-            "min_sequence_tokens": 2,
-            "padding_policy": "right_pad_to_longest_row_with_loss_mask",
-            "pad_token_id": dataset.pad_token_id,
-            "pad_token": PAD_TOKEN_TEXT,
-            "special_tokens_in_text": False,
-        },
+        "sequence_preparation": sequence_preparation,
         "split": {
             "strategy": config.split_strategy,
             "seed": config.seed,
@@ -703,6 +760,9 @@ def _load_split(
     entry: Mapping[str, Any],
     tokenizer: TokenizerReference,
     window_tokens: int,
+    *,
+    packing_scope: str,
+    allowed_stored_special_ids: frozenset,
 ) -> DatasetSplit:
     if not isinstance(entry, Mapping):
         raise DatasetError("splits.{} must be an object.".format(name))
@@ -824,7 +884,7 @@ def _load_split(
                         name, index, token_id, tokenizer.vocab_size - 1
                     )
                 )
-            if token_id in special_ids:
+            if token_id in special_ids and token_id not in allowed_stored_special_ids:
                 raise DatasetError(
                     "{} record {} contains reserved special-token ID {} in text.".format(
                         name, index, token_id
@@ -881,6 +941,23 @@ def _load_split(
             raw_text_length_value = _require_int(
                 record["raw_text_length"], "raw_text_length"
             )
+        record_packing_scope = str(record.get("packing_scope", packing_scope))
+        if record_packing_scope not in PACKING_SCOPES:
+            raise DatasetError(
+                "{} record {} has invalid packing_scope {!r}.".format(
+                    name, index, record_packing_scope
+                )
+            )
+        paragraph_start_index = paragraph_index_value
+        paragraph_end_index = paragraph_index_value
+        if "paragraph_start_index" in record:
+            paragraph_start_index = _require_int(
+                record["paragraph_start_index"], "paragraph_start_index"
+            )
+        if "paragraph_end_index" in record:
+            paragraph_end_index = _require_int(
+                record["paragraph_end_index"], "paragraph_end_index"
+            )
         sequences.append(
             TokenSequence(
                 sequence_id=index,
@@ -900,6 +977,9 @@ def _load_split(
                 window_count=window_count,
                 tokenizer_id=record["tokenizer_id"],
                 tokenizer_version=str(record["tokenizer_version"]),
+                packing_scope=record_packing_scope,
+                paragraph_start_index=paragraph_start_index,
+                paragraph_end_index=paragraph_end_index,
             )
         )
         expected_offset += count
@@ -909,14 +989,106 @@ def _load_split(
                 name, expected_offset, len(token_values)
             )
         )
-    _validate_sequence_groups(name, sequences, window_tokens)
+    _validate_sequence_groups(
+        name,
+        sequences,
+        window_tokens,
+        packing_scope=packing_scope,
+    )
     return DatasetSplit(name=name, sequences=tuple(sequences))
 
 
-def _validate_sequence_groups(
-    name: str, sequences: Sequence[TokenSequence], window_tokens: int
+def _validate_disjoint_windows(
+    name: str,
+    key: Tuple[Any, ...],
+    ordered: Sequence[TokenSequence],
+    window_tokens: int,
+    source_token_count: int,
+    *,
+    unit_label: str,
 ) -> None:
-    """Reject records that cannot come from disjoint single-paragraph windows."""
+    window_count = ordered[0].window_count
+    if [sequence.window_index for sequence in ordered] != list(range(window_count)):
+        raise DatasetError(
+            "{} {} {} has incomplete or duplicate windows.".format(
+                name, unit_label, key
+            )
+        )
+    if any(sequence.window_count != window_count for sequence in ordered):
+        raise DatasetError(
+            "{} {} {} has inconsistent window counts.".format(name, unit_label, key)
+        )
+    for sequence in ordered[:-1]:
+        if sequence.token_count != window_tokens:
+            raise DatasetError(
+                "{} {} {} has a non-final window of {} tokens; expected {}.".format(
+                    name, unit_label, key, sequence.token_count, window_tokens
+                )
+            )
+    total = sum(sequence.token_count for sequence in ordered)
+    if not 0 <= source_token_count - total <= 1:
+        raise DatasetError(
+            "{} {} {} windows cover {} of {} tokens; only a "
+            "single-token tail may be omitted.".format(
+                name, unit_label, key, total, source_token_count
+            )
+        )
+
+
+def _validate_sequence_groups(
+    name: str,
+    sequences: Sequence[TokenSequence],
+    window_tokens: int,
+    *,
+    packing_scope: str,
+) -> None:
+    """Reject records that cannot come from disjoint prepared windows."""
+    if packing_scope == "chapter":
+        order = [
+            (sequence.book_id, sequence.chapter_index, sequence.window_index)
+            for sequence in sequences
+        ]
+        if order != sorted(order) or len(set(order)) != len(order):
+            raise DatasetError(
+                "{} records are not in deterministic chapter/window order.".format(
+                    name
+                )
+            )
+        groups: Dict[Tuple[str, int], List[TokenSequence]] = {}
+        for sequence in sequences:
+            groups.setdefault((sequence.book_id, sequence.chapter_index), []).append(
+                sequence
+            )
+        for key, group in groups.items():
+            ordered = sorted(group, key=lambda item: item.window_index)
+            reference = ordered[0]
+            for attribute in (
+                "book_title",
+                "chapter_id",
+                "chapter_title",
+                "paragraph_token_count",
+                "tokenizer_id",
+                "tokenizer_version",
+            ):
+                if any(
+                    getattr(sequence, attribute) != getattr(reference, attribute)
+                    for sequence in ordered
+                ):
+                    raise DatasetError(
+                        "{} chapter {} has inconsistent {} metadata.".format(
+                            name, key, attribute
+                        )
+                    )
+            _validate_disjoint_windows(
+                name,
+                key,
+                ordered,
+                window_tokens,
+                reference.paragraph_token_count,
+                unit_label="chapter",
+            )
+        return
+
     order = [
         (
             sequence.book_id,
@@ -931,7 +1103,7 @@ def _validate_sequence_groups(
             "{} records are not in deterministic paragraph/window order.".format(name)
         )
 
-    groups: Dict[Tuple[str, int, int], List[TokenSequence]] = {}
+    groups = {}
     for sequence in sequences:
         groups.setdefault(
             (sequence.book_id, sequence.chapter_index, sequence.paragraph_index),
@@ -940,19 +1112,6 @@ def _validate_sequence_groups(
 
     for key, group in groups.items():
         ordered = sorted(group, key=lambda item: item.window_index)
-        window_count = ordered[0].window_count
-        if [sequence.window_index for sequence in ordered] != list(
-            range(window_count)
-        ):
-            raise DatasetError(
-                "{} paragraph {} has incomplete or duplicate windows.".format(
-                    name, key
-                )
-            )
-        if any(sequence.window_count != window_count for sequence in group):
-            raise DatasetError(
-                "{} paragraph {} has inconsistent window counts.".format(name, key)
-            )
         reference = ordered[0]
         for attribute in (
             "book_title",
@@ -975,23 +1134,14 @@ def _validate_sequence_groups(
                         name, key, attribute
                     )
                 )
-        for sequence in ordered[:-1]:
-            if sequence.token_count != window_tokens:
-                raise DatasetError(
-                    "{} paragraph {} has a non-final window of {} tokens; "
-                    "expected {}.".format(
-                        name, key, sequence.token_count, window_tokens
-                    )
-                )
-        total = sum(sequence.token_count for sequence in ordered)
-        paragraph_tokens = reference.paragraph_token_count
-        if not 0 <= paragraph_tokens - total <= 1:
-            raise DatasetError(
-                "{} paragraph {} windows cover {} of {} tokens; only a "
-                "single-token tail may be omitted.".format(
-                    name, key, total, paragraph_tokens
-                )
-            )
+        _validate_disjoint_windows(
+            name,
+            key,
+            ordered,
+            window_tokens,
+            reference.paragraph_token_count,
+            unit_label="paragraph",
+        )
 
 
 def _validate_no_leakage(train: DatasetSplit, validation: DatasetSplit, strategy: str) -> None:
@@ -1039,10 +1189,10 @@ def load_prepared_dataset(
                 manifest.get("format"), DATASET_FORMAT_NAME
             )
         )
-    if manifest.get("format_version") != DATASET_FORMAT_VERSION:
+    if manifest.get("format_version") not in SUPPORTED_DATASET_FORMAT_VERSIONS:
         raise DatasetError(
-            "Unsupported dataset format version {!r}; expected {}.".format(
-                manifest.get("format_version"), DATASET_FORMAT_VERSION
+            "Unsupported dataset format version {!r}; expected one of {}.".format(
+                manifest.get("format_version"), SUPPORTED_DATASET_FORMAT_VERSIONS
             )
         )
     _verify_manifest_integrity(manifest)
@@ -1069,6 +1219,13 @@ def load_prepared_dataset(
     if not isinstance(corpus, Mapping):
         raise DatasetError("corpus must be an object.")
 
+    packing_scope = str(preparation.get("packing_scope", "paragraph"))
+    if packing_scope not in PACKING_SCOPES:
+        raise DatasetError(
+            "sequence_preparation.packing_scope must be one of {}.".format(
+                ", ".join(PACKING_SCOPES)
+            )
+        )
     config = DatasetConfig(
         context_length=_require_int(
             preparation.get("context_length"), "sequence_preparation.context_length"
@@ -1077,7 +1234,9 @@ def load_prepared_dataset(
         validation_fraction=float(split_info.get("validation_fraction")),
         seed=_require_int(split_info.get("seed"), "split.seed"),
         window_strategy=str(preparation.get("window_strategy")),
+        packing_scope=packing_scope,
     )
+    allowed_stored_special_ids = _stored_special_token_ids(config)
     if _require_int(
         preparation.get("window_tokens"), "sequence_preparation.window_tokens"
     ) != config.window_tokens:
@@ -1085,9 +1244,23 @@ def load_prepared_dataset(
     if preparation.get("pad_token_id") != tokenizer.pad_token_id:
         raise DatasetError("Manifest padding token does not match the tokenizer.")
 
-    train = _load_split(root, "train", split_entries.get("train"), tokenizer, config.window_tokens)
+    train = _load_split(
+        root,
+        "train",
+        split_entries.get("train"),
+        tokenizer,
+        config.window_tokens,
+        packing_scope=config.packing_scope,
+        allowed_stored_special_ids=allowed_stored_special_ids,
+    )
     validation = _load_split(
-        root, "validation", split_entries.get("validation"), tokenizer, config.window_tokens
+        root,
+        "validation",
+        split_entries.get("validation"),
+        tokenizer,
+        config.window_tokens,
+        packing_scope=config.packing_scope,
+        allowed_stored_special_ids=allowed_stored_special_ids,
     )
     _validate_no_leakage(train, validation, config.split_strategy)
     if not train.sequences or not validation.sequences:

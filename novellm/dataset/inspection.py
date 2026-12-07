@@ -177,7 +177,14 @@ def compute_dataset_statistics(
 
     total_tokens = sum(token_lengths)
     assigned_tokens = train.token_count + validation.token_count
-    dropped_tokens = total_tokens - assigned_tokens
+    separator_tokens_inserted = int(
+        dropped_counts.get("separator_tokens_inserted", 0)
+    )
+    packed_tokens = total_tokens + separator_tokens_inserted
+    if config.packing_scope == "chapter":
+        dropped_tokens = packed_tokens - assigned_tokens
+    else:
+        dropped_tokens = total_tokens - assigned_tokens
     reported_drops = (
         int(dropped_counts.get("dropped_single_token_tokens", 0))
         + int(dropped_counts.get("dropped_tail_tokens", 0))
@@ -232,6 +239,13 @@ def compute_dataset_statistics(
         "paragraphs_with_dropped_tail": int(
             dropped_counts.get("paragraphs_with_dropped_tail", 0)
         ),
+        "separator_tokens_inserted": separator_tokens_inserted,
+        "packed_tokens": packed_tokens,
+        "packing_scope": config.packing_scope,
+        "single_token_chapters": int(dropped_counts.get("single_token_chapters", 0)),
+        "chapters_with_dropped_tail": int(
+            dropped_counts.get("chapters_with_dropped_tail", 0)
+        ),
         "paragraphs_shorter_than_context_length": len(short_context),
         "paragraphs_shorter_than_window": len(short_window),
         "train_paragraphs_shorter_than_context_length": len(train_short),
@@ -278,9 +292,14 @@ def compute_dataset_statistics(
             ),
             "validation_tokens": "Same convention as train_tokens for validation.",
             "dropped_tokens": (
-                "total_tokens minus train_tokens minus validation_tokens. It "
-                "consists of single-token paragraphs and a one-token remainder "
-                "when a long paragraph cannot form a final causal pair."
+                "For paragraph packing: total_tokens minus assigned_tokens. For "
+                "chapter packing: packed_tokens (paragraph tokens plus inserted "
+                "separator tokens) minus assigned_tokens. Reported drops are "
+                "single-token streams and one-token window remainders."
+            ),
+            "packed_tokens": (
+                "Paragraph token count plus separator_tokens_inserted when "
+                "chapter packing is enabled; otherwise equals total_tokens."
             ),
             "windows_generated": (
                 "Number of stored causal windows; each supplies context_length "
@@ -299,7 +318,8 @@ def format_dataset_summary(dataset: PreparedDataset) -> List[str]:
     statistics = dataset.statistics
     manifest = dataset.manifest or {}
     lines: List[str] = []
-    lines.append("Format: {} v{}".format(DATASET_FORMAT_NAME, DATASET_FORMAT_VERSION))
+    format_version = manifest.get("format_version", DATASET_FORMAT_VERSION)
+    lines.append("Format: {} v{}".format(DATASET_FORMAT_NAME, format_version))
     if dataset.root is not None:
         lines.append("Dataset: {}".format(dataset.root))
     if manifest.get("dataset_id"):
@@ -470,6 +490,9 @@ def validate_prepared_dataset(
 
     token_errors: List[str] = []
     seen_windows = set()
+    allowed_stored_special_ids = (
+        frozenset({259}) if dataset.config.packing_scope == "chapter" else frozenset()
+    )
     for split in (dataset.train, dataset.validation):
         for sequence in split.sequences:
             if not 2 <= sequence.token_count <= dataset.config.window_tokens:
@@ -479,9 +502,17 @@ def validate_prepared_dataset(
                     )
                 )
             if any(
-                token_id < 0
-                or token_id >= dataset.tokenizer.vocab_size
-                or token_id in dataset.tokenizer.special_token_ids
+                token_id < 0 or token_id >= dataset.tokenizer.vocab_size
+                for token_id in sequence.tokens
+            ):
+                token_errors.append(
+                    "{} sequence {} contains an out-of-range token ID.".format(
+                        split.name, sequence.sequence_id
+                    )
+                )
+            if any(
+                token_id in dataset.tokenizer.special_token_ids
+                and token_id not in allowed_stored_special_ids
                 for token_id in sequence.tokens
             ):
                 token_errors.append(
@@ -489,20 +520,26 @@ def validate_prepared_dataset(
                         split.name, sequence.sequence_id
                     )
                 )
-            paragraph_window = (
-                split.name,
-                sequence.book_id,
-                sequence.chapter_index,
-                sequence.paragraph_index,
-                sequence.window_index,
-            )
-            if paragraph_window in seen_windows:
-                token_errors.append(
-                    "Duplicate paragraph window provenance: {}.".format(
-                        paragraph_window
-                    )
+            if dataset.config.packing_scope == "chapter":
+                window_key = (
+                    split.name,
+                    sequence.book_id,
+                    sequence.chapter_index,
+                    sequence.window_index,
                 )
-            seen_windows.add(paragraph_window)
+            else:
+                window_key = (
+                    split.name,
+                    sequence.book_id,
+                    sequence.chapter_index,
+                    sequence.paragraph_index,
+                    sequence.window_index,
+                )
+            if window_key in seen_windows:
+                token_errors.append(
+                    "Duplicate window provenance: {}.".format(window_key)
+                )
+            seen_windows.add(window_key)
     _check(
         checks,
         errors,

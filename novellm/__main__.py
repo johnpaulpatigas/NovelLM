@@ -900,6 +900,12 @@ def main() -> int:
     dataset_prepare_parser.add_argument("--validation-fraction", type=float, default=0.1)
     dataset_prepare_parser.add_argument("--seed", type=int, default=17)
     dataset_prepare_parser.add_argument(
+        "--packing-scope",
+        choices=("paragraph", "chapter"),
+        default="paragraph",
+        help="Pack disjoint windows within each paragraph (default) or chapter.",
+    )
+    dataset_prepare_parser.add_argument(
         "--overwrite",
         action="store_true",
         help="Allow replacing an existing non-empty dataset directory.",
@@ -1092,6 +1098,7 @@ def main() -> int:
                 validation_fraction=args.validation_fraction,
                 seed=args.seed,
                 context_length=args.context_length,
+                packing_scope=args.packing_scope,
                 overwrite=args.overwrite,
             )
             for line in format_dataset_summary(dataset):

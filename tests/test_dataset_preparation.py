@@ -16,7 +16,11 @@ from novellm.dataset import (
     prepare_dataset,
     window_paragraph_tokens,
 )
-from novellm.dataset.preparation import EXPECTED_BPE_2048_VOCAB_SIZE
+from novellm.dataset.preparation import (
+    EXPECTED_BPE_2048_VOCAB_SIZE,
+    pack_chapter_paragraph_tokens,
+)
+from novellm.tokenizer.special_tokens import SEP_TOKEN
 from novellm.tokenizer import PAD_TOKEN
 
 
@@ -27,6 +31,7 @@ def _prepared(
     context_length: int = 16,
     seed: int = 17,
     split: str = "chapter",
+    packing_scope: str = "paragraph",
 ):
     return prepare_dataset(
         corpus,
@@ -34,6 +39,7 @@ def _prepared(
         context_length=context_length,
         seed=seed,
         split_strategy=split,
+        packing_scope=packing_scope,
     )
 
 
@@ -225,6 +231,62 @@ def test_tokenizer_verification_accepts_bpe_4096_by_default(
             synthetic_tokenizer_4096_path,
             expected_vocab_size=2048,
         )
+
+
+def test_chapter_packing_fewer_windows_and_allows_sep_in_streams(
+    synthetic_corpus: Path, synthetic_tokenizer_path: Path
+) -> None:
+    paragraph_dataset = _prepared(synthetic_corpus, synthetic_tokenizer_path)
+    chapter_dataset = _prepared(
+        synthetic_corpus, synthetic_tokenizer_path, packing_scope="chapter"
+    )
+    assert chapter_dataset.config.packing_scope == "chapter"
+    assert chapter_dataset.statistics["separator_tokens_inserted"] > 0
+    assert chapter_dataset.statistics["packed_tokens"] == (
+        chapter_dataset.statistics["total_tokens"]
+        + chapter_dataset.statistics["separator_tokens_inserted"]
+    )
+    paragraph_windows = (
+        paragraph_dataset.train.sequence_count
+        + paragraph_dataset.validation.sequence_count
+    )
+    chapter_windows = (
+        chapter_dataset.train.sequence_count
+        + chapter_dataset.validation.sequence_count
+    )
+    assert chapter_windows < paragraph_windows
+    sep_id = load_verified_tokenizer(synthetic_tokenizer_path).special_token_id(
+        SEP_TOKEN
+    )
+    for split in (chapter_dataset.train, chapter_dataset.validation):
+        offset_by_chapter: dict = {}
+        for sequence in split.sequences:
+            assert sequence.packing_scope == "chapter"
+            assert not (set(sequence.tokens) & {256, 257, 258})
+            key = (sequence.book_id, sequence.chapter_index)
+            offset_by_chapter.setdefault(key, []).append(sequence)
+            if sep_id in sequence.tokens:
+                assert sep_id in sequence.tokens
+        for key, sequences in offset_by_chapter.items():
+            ordered = sorted(sequences, key=lambda item: item.window_index)
+            flattened = tuple(token for sequence in ordered for token in sequence.tokens)
+            assert 2 <= len(flattened)
+
+
+def test_pack_chapter_stream_inserts_sep_between_nonempty_paragraphs() -> None:
+    from novellm.dataset.dataset import CorpusParagraph
+
+    paragraphs = (
+        CorpusParagraph(0, "p-1", "paragraph", "ab", 2, (10, 11)),
+        CorpusParagraph(1, "p-2", "paragraph", "cd", 2, (12,)),
+        CorpusParagraph(2, "p-3", "paragraph", "", 0, ()),
+    )
+    stream, boundaries, separator_count = pack_chapter_paragraph_tokens(
+        paragraphs, sep_token_id=259
+    )
+    assert stream == (10, 11, 259, 12)
+    assert separator_count == 1
+    assert boundaries == [(0, 0, 2), (1, 3, 4)]
 
 
 def test_summary_and_statistics_never_include_paragraph_text(

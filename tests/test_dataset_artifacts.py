@@ -57,6 +57,34 @@ def _write_manifest(path: Path, manifest: dict) -> None:
     path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
 
 
+def test_chapter_packed_dataset_uses_format_version_two(
+    synthetic_corpus: Path,
+    synthetic_tokenizer_path: Path,
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "chapter-dataset"
+    dataset = prepare_dataset(
+        synthetic_corpus,
+        synthetic_tokenizer_path,
+        context_length=16,
+        packing_scope="chapter",
+    )
+    save_prepared_dataset(
+        dataset, directory, created_at_utc="2026-01-01T00:00:00Z"
+    )
+    manifest = json.loads(
+        (directory / MANIFEST_FILENAME).read_text(encoding="utf-8")
+    )
+    assert manifest["format_version"] == 2
+    assert manifest["sequence_preparation"]["packing_scope"] == "chapter"
+    assert manifest["sequence_preparation"]["special_tokens_in_stored_sequences"] == [
+        "<|sep|>"
+    ]
+    reloaded = load_prepared_dataset(directory)
+    assert reloaded.config.packing_scope == "chapter"
+    assert reloaded.train.sequence_count == dataset.train.sequence_count
+
+
 def test_prepare_save_and_reload_round_trip(
     synthetic_corpus: Path,
     synthetic_tokenizer_path: Path,

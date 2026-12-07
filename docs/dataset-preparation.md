@@ -13,18 +13,22 @@ does **not** train a model, add embeddings or attention, or implement M3.2.
 - **Provenance is preserved.** Every stored sequence records its book, chapter,
   paragraph, window index, and tokenizer identity, including a text-free summary
   of source and processed-file SHA-256 hashes.
-- **Paragraph boundaries are hard boundaries.** The default training unit is one
-  independent paragraph. A causal window is built from a single paragraph and
-  never joins the end of one paragraph to the start of another.
+- **Paragraph boundaries are hard boundaries by default.** With
+  `packing_scope=paragraph` (the default), each causal window comes from one
+  paragraph only. With `packing_scope=chapter`, consecutive paragraphs inside a
+  chapter are concatenated in order with `<|sep|>` between them, then split into
+  disjoint windows. Packing never crosses chapter or book boundaries.
 - **No leakage.** Evaluation uses whole chapters by default or whole books when
   requested. No chapter appears in both splits, and book-level splits share no
   book.
 - **Deterministic output.** Given the same corpus, tokenizer, settings, and
   seed, preparation produces byte-identical token files and the same split
   assignment. Batch shuffling is reproducible per seed and epoch.
-- **No invented special tokens.** Ordinary text is encoded with the tokenizer's
-  normal byte/BPE path. `<|bos|>`, `<|eos|>`, and `<|sep|>` are not inserted.
-  `<|pad|>` is used only for batch padding and is always excluded from the loss.
+- **No invented special tokens in source text.** Ordinary text is encoded with
+  the tokenizer's normal byte/BPE path. `<|bos|>`, `<|eos|>`, and `<|sep|>` are
+  not interpreted from prose. Chapter packing inserts `<|sep|>` only between
+  paragraphs at dataset preparation time. `<|pad|>` is used only for batch
+  padding and is always excluded from the loss.
 - **Outside Git.** Datasets are written under
   `<corpus-dir>/datasets/<tokenizer-name>/`, which is outside this repository.
 
@@ -91,6 +95,7 @@ tokenizer.
 | `--split-strategy` | `chapter` | `chapter` or `book`. |
 | `--validation-fraction` | `0.1` | Requested validation share. |
 | `--seed` | `17` | Split and shuffle seed. |
+| `--packing-scope` | `paragraph` | `paragraph` or `chapter` token stream packing. |
 | `--overwrite` | off | Replace an existing dataset directory. |
 
 ## On-disk format
@@ -136,9 +141,11 @@ For a paragraph with `n` BPE tokens and `context_length = C`:
    form an input/target pair. Those tokens are excluded and reported as dropped
    tokens in the manifest statistics.
 
-Windows are disjoint by default. No window crosses a paragraph, chapter, or
-book boundary. The pipeline does not insert EOS between paragraphs or invent
-document separators.
+Windows are disjoint by default. Paragraph packing never crosses a paragraph,
+chapter, or book boundary. Chapter packing may cross paragraph boundaries within
+one chapter using explicit `<|sep|>` delimiters, but never crosses chapters or
+books. The pipeline does not insert EOS between paragraphs or invent document
+separators beyond `<|sep|>` in chapter mode.
 
 ## Batching
 
