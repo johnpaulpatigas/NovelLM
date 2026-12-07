@@ -417,20 +417,22 @@ def _build_chapters(
             )
             continue
 
-        chapter = _extract_chapter(
+        extracted_chapters = _extract_chapter(
             book,
             spine_documents,
             start_index,
             next_index,
             title,
-            len(chapters) + 1,
             issues,
             metadata=metadata,
         )
-        if chapter is None:
+        if not extracted_chapters:
             continue
-        chapters.append(chapter)
-        for index in range(start_index, chapter["spine_end_index"]):
+        spine_end_index = extracted_chapters[0]["spine_end_index"]
+        for chapter in extracted_chapters:
+            chapter["chapter_id"] = "ch-{:04d}".format(len(chapters) + 1)
+            chapters.append(chapter)
+        for index in range(start_index, spine_end_index):
             if index in documents_by_index:
                 covered.add(index)
     _propagate_supplementary_sequence(chapters, len(spine_documents))
@@ -443,16 +445,13 @@ def _extract_chapter(
     start_index: int,
     end_index: int,
     title: Optional[str],
-    chapter_number: int,
     issues: List[Dict[str, Any]],
     *,
     metadata: Optional[Dict[str, Any]] = None,
-) -> Optional[Dict[str, Any]]:
+) -> List[Dict[str, Any]]:
     document_by_index = {document["index"]: document for document in spine_documents}
-    paragraphs: List[Dict[str, Any]] = []
-    headings: List[str] = []
+    blocks: List[Dict[str, Any]] = []
     source_documents: List[str] = []
-    scene_breaks: List[Dict[str, Any]] = []
     parse_failed = False
     last_index = start_index - 1
 
@@ -468,8 +467,8 @@ def _extract_chapter(
         source_documents.append(document["name"])
         last_index = index
         try:
-            document_paragraphs, document_headings, document_breaks, doc_signals = _extract_document(
-                document["item"].get_content(), len(paragraphs)
+            document_blocks, doc_signals = _extract_document_blocks(
+                document["item"].get_content()
             )
             html_signals["has_table"] = html_signals["has_table"] or doc_signals["has_table"]
             html_signals["has_list"] = html_signals["has_list"] or doc_signals["has_list"]
@@ -485,79 +484,75 @@ def _extract_chapter(
                 )
             )
             continue
-        headings.extend(document_headings)
-        paragraphs.extend(document_paragraphs)
-        scene_breaks.extend(document_breaks)
+        blocks.extend(document_blocks)
 
-    if parse_failed and not paragraphs:
-        return None
+    if parse_failed and not blocks:
+        return []
 
     if not source_documents:
-        return None
+        return []
 
-    # Lift short leading title lines into headings rather than treating them as prose.
-    title_key = _fold_text(title or "")
-    removed_leading = 0
-    while paragraphs:
-        first_text = paragraphs[0]["text"]
-        folded = _fold_text(first_text)
-        if (
-            paragraphs[0]["kind"] == "paragraph"
-            and len(first_text) <= 80
-            and title_key
-            and folded
-            and (folded == title_key or folded in title_key)
-        ):
-            headings.append(first_text)
-            paragraphs.pop(0)
-            removed_leading += 1
-            continue
-        break
-    if removed_leading:
-        for marker in scene_breaks:
-            index = marker.get("after_paragraph_index", 0)
-            if isinstance(index, int) and not isinstance(index, bool):
-                marker["after_paragraph_index"] = max(0, index - removed_leading)
-    # Re-number paragraphs deterministically after any leading heading removal.
-    for paragraph_number, paragraph in enumerate(paragraphs, start=1):
-        paragraph["paragraph_id"] = "p-{:04d}".format(paragraph_number)
-    scene_breaks = _clamp_scene_breaks(scene_breaks, len(paragraphs))
-
-    headings = _dedupe_strings(headings)
-    if not title and headings:
-        title = headings[0]
-    if not title:
-        issues.append(
-            make_issue(
-                WARNING,
-                "missing_chapter_title",
-                "Chapter has no table-of-contents or heading title.",
-                location=source_documents[0],
-            )
+    pre_split_tail: List[Tuple[Optional[str], List[Dict[str, Any]]]] = []
+    if title and _NARRATIVE_ENDING_TITLE_RE.search(str(title)):
+        split_parts = _split_supplementary_tail(
+            title,
+            blocks,
+            metadata=metadata,
+            allow_tail_split=True,
         )
+        title, blocks = split_parts[0]
+        pre_split_tail = split_parts[1:]
 
-    content_role, classification_reason = _classify_chapter(
-        title=title,
-        headings=headings,
-        paragraphs=paragraphs,
-        html_signals=html_signals,
-        spine_start_index=start_index,
-        spine_count=len(spine_documents),
-        metadata=metadata,
-    )
+    marker_indices = _intradocument_marker_indices(blocks)
+    had_intradocument_markers = bool(marker_indices)
+    if marker_indices:
+        blocks = blocks[marker_indices[0] :]
+        marker_indices = _intradocument_marker_indices(blocks)
 
-    return {
-        "chapter_id": "ch-{:04d}".format(chapter_number),
-        "title": title,
-        "content_role": content_role,
-        "classification_reason": classification_reason,
-        "headings": headings,
-        "source_documents": source_documents,
-        "spine_start_index": start_index,
-        "spine_end_index": last_index + 1,
-        "scene_breaks": scene_breaks,
-        "paragraphs": paragraphs,
-    }
+    segments = _segment_blocks_by_markers(blocks, title)
+    chapters: List[Dict[str, Any]] = []
+    for segment_index, (segment_title, segment_blocks) in enumerate(segments):
+        is_final = segment_index == len(segments) - 1
+        for part_title, part_blocks in _split_supplementary_tail(
+            segment_title,
+            segment_blocks,
+            metadata=metadata,
+            allow_tail_split=_allows_back_matter_tail_split(
+                segment_title, had_intradocument_markers, is_final
+            ),
+        ):
+            chapter = _chapter_from_blocks(
+                part_title,
+                part_blocks,
+                toc_title=title,
+                apply_toc_title_lift=not marker_indices and len(segments) == 1,
+                source_documents=source_documents,
+                spine_start_index=start_index,
+                spine_end_index=last_index + 1,
+                spine_count=len(spine_documents),
+                html_signals=html_signals,
+                metadata=metadata,
+                issues=issues,
+            )
+            if chapter is not None:
+                chapters.append(chapter)
+    for tail_title, tail_blocks in pre_split_tail:
+        chapter = _chapter_from_blocks(
+            tail_title,
+            tail_blocks,
+            toc_title=title,
+            apply_toc_title_lift=False,
+            source_documents=source_documents,
+            spine_start_index=start_index,
+            spine_end_index=last_index + 1,
+            spine_count=len(spine_documents),
+            html_signals=html_signals,
+            metadata=metadata,
+            issues=issues,
+        )
+        if chapter is not None:
+            chapters.append(chapter)
+    return chapters
 
 
 _STRUCTURAL_TITLE_RE = re.compile(
@@ -579,6 +574,376 @@ _PREVIEW_RESTART_TITLE_RE = re.compile(
     r"^\s*(?:prologue|chapter\s+(?:1|one)|1|one)\s*$", re.IGNORECASE
 )
 _NARRATIVE_ENDING_TITLE_RE = re.compile(r"\b(?:epilogue|afterword)\b", re.IGNORECASE)
+_INTRADOC_PROLOGUE_EPILOGUE_RE = re.compile(r"^(?:prologue|epilogue|afterword)$", re.IGNORECASE)
+_INTRADOC_CHAPTER_LABEL_RE = re.compile(
+    r"^chapter\s+(?:\d+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty(?:[- ]?(?:one|two|three|four|five))?)"
+    r"(?:\s*[:—–-]\s*.+)?$",
+    re.IGNORECASE,
+)
+_AUTHOR_BIOGRAPHY_CUE_RE = re.compile(
+    r"\b(?:author of|graduate of|graduated from|lives in|living in|"
+    r"novels? for|books? for)\b",
+    re.IGNORECASE,
+)
+_PUBLICATION_DATE_SUFFIX_RE = re.compile(
+    r",\s*(?:\d{1,2}\s+)?(?:\w+\s+)?\d{2,4}\s*$",
+    re.IGNORECASE,
+)
+_PERIODICAL_MASTHEAD_RE = re.compile(
+    r"\b(?:society\s+papers|gazette|chronicle|herald|review|journal|bulletin|dispatch|ledger)\b",
+    re.IGNORECASE,
+)
+_POST_STORY_SCENE_BREAK_LOOKBACK = 8
+_ROMAN_SECTION_MARKER_RE = re.compile(
+    r"^(?:[ivxlcdm]+)$",
+    re.IGNORECASE,
+)
+_DROP_CAP_CLASS_RE = re.compile(
+    r"(?:drop-?cap|scap|cap3|underline)",
+    re.IGNORECASE,
+)
+_PUBLISHER_SECTION_HEAD_CLASS = "x05-head-a"
+_PUBLISHER_BODY_FIRST_LINE_CLASS = "x01-fm-front-sales-body-fl"
+
+
+def _is_intradocument_chapter_marker(text: str) -> bool:
+    cleaned = _WHITESPACE_RE.sub(" ", str(text)).strip()
+    if not cleaned or len(cleaned) > 120 or "\n" in cleaned:
+        return False
+    if _INTRADOC_PROLOGUE_EPILOGUE_RE.match(cleaned):
+        return True
+    return bool(_INTRADOC_CHAPTER_LABEL_RE.match(cleaned))
+
+
+def _block_marker_text(block: Dict[str, Any]) -> Optional[str]:
+    block_type = block.get("block_type")
+    if block_type == "heading":
+        return _clean_heading(block.get("text"))
+    if block_type == "paragraph" and block.get("kind") == "paragraph":
+        return _clean_heading(block.get("text"))
+    return None
+
+
+def _intradocument_marker_indices(blocks: Sequence[Dict[str, Any]]) -> List[int]:
+    indices: List[int] = []
+    for index, block in enumerate(blocks):
+        marker_text = _block_marker_text(block)
+        if marker_text and _is_intradocument_chapter_marker(marker_text):
+            indices.append(index)
+    return indices
+
+
+def _segment_blocks_by_markers(
+    blocks: Sequence[Dict[str, Any]], toc_title: Optional[str]
+) -> List[Tuple[Optional[str], List[Dict[str, Any]]]]:
+    marker_indices = _intradocument_marker_indices(blocks)
+    if not marker_indices:
+        return [(toc_title, list(blocks))]
+    if len(marker_indices) == 1:
+        marker_text = _block_marker_text(blocks[marker_indices[0]])
+        return [(marker_text or toc_title, list(blocks[marker_indices[0] + 1 :]))]
+    segments: List[Tuple[Optional[str], List[Dict[str, Any]]]] = []
+    for position, start in enumerate(marker_indices):
+        end = (
+            marker_indices[position + 1]
+            if position + 1 < len(marker_indices)
+            else len(blocks)
+        )
+        segments.append((_block_marker_text(blocks[start]), list(blocks[start + 1 : end])))
+    return segments
+
+
+_STANDALONE_SUPPLEMENTARY_LINE_RE = re.compile(
+    r"^(?:reading\s+group\s+guide|discussion\s+questions?|author\s+q\s*&\s*a|"
+    r"q\s*&\s*a|about\s+the\s+author|author\s+biography|biography|"
+    r"acknowledg\w*|permissions?(?:\s+acknowledgments?)?|also\s+by\b.*|"
+    r"by\s+the\s+same\s+author|other\s+titles|titles\s+by|next\s+reads|"
+    r"praise\s+for|preview\s+of\b.*|excerpt\s+from\b.*|advertisement|interview|"
+    r"bibliography|glossary|appendix|list\s+of\s+characters|dramatis\s+personae|"
+    r"contents|copyright(?:\s+page)?|table\s+of\s+contents|begin\s+reading|"
+    r"front\s+cover\s+image)\s*$",
+    re.IGNORECASE,
+)
+_EPIGRAPH_TITLE_RE = re.compile(r"^\s*epigraph\s*$", re.IGNORECASE)
+_NAVIGATION_HUB_TITLE_RE = re.compile(r"^\s*welcome\s*$", re.IGNORECASE)
+
+
+def _allows_back_matter_tail_split(
+    segment_title: Optional[str],
+    had_intradocument_markers: bool,
+    is_final_segment: bool,
+) -> bool:
+    if not is_final_segment:
+        return False
+    return had_intradocument_markers
+
+
+def _is_standalone_supplementary_marker(text: str) -> bool:
+    cleaned = _WHITESPACE_RE.sub(" ", str(text)).strip()
+    if not cleaned or len(cleaned) > 160 or "\n" in cleaned:
+        return False
+    if _EXCLUDED_TITLE_RE.search(cleaned):
+        return True
+    return bool(_STANDALONE_SUPPLEMENTARY_LINE_RE.match(cleaned))
+
+
+def _paragraph_starts_with_author_name(
+    text: str, metadata: Optional[Dict[str, Any]], *, require_all_caps: bool = False
+) -> bool:
+    if not metadata:
+        return False
+    stripped = str(text).lstrip()
+    folded_prefix = _fold_text(stripped[:160])
+    for author in metadata.get("authors") or []:
+        if not isinstance(author, str) or not author.strip():
+            continue
+        author = author.strip()
+        if require_all_caps and stripped.startswith(author.upper()):
+            return True
+        full = _fold_text(author)
+        if full and folded_prefix.startswith(full):
+            return True
+        parts = author.split()
+        if parts:
+            last = _fold_text(parts[-1])
+            if last and re.match(r"{}\b".format(re.escape(last)), folded_prefix):
+                return True
+    return False
+
+
+def _paragraph_opens_author_biography(text: str, metadata: Optional[Dict[str, Any]]) -> bool:
+    if not metadata:
+        return False
+    if not _paragraph_starts_with_author_name(text, metadata):
+        return False
+    if _AUTHOR_BIOGRAPHY_CUE_RE.search(text):
+        return True
+    return _paragraph_starts_with_author_name(text, metadata, require_all_caps=True)
+
+
+def _scene_break_precedes(
+    blocks: Sequence[Dict[str, Any]], index: int, *, lookback: int = _POST_STORY_SCENE_BREAK_LOOKBACK
+) -> bool:
+    start = max(0, index - lookback)
+    for position in range(start, index):
+        block = blocks[position]
+        if block.get("block_type") == "structural_scene_break":
+            return True
+        if block.get("block_type") == "paragraph" and block.get("kind") == "scene_break":
+            return True
+    return False
+
+
+def _is_post_story_section_heading(text: str) -> bool:
+    """Standalone periodical-style title, not an in-story dateline with a publication date."""
+    cleaned = _WHITESPACE_RE.sub(" ", str(text)).strip()
+    if not cleaned or len(cleaned) > 100 or "\n" in cleaned:
+        return False
+    if _PUBLICATION_DATE_SUFFIX_RE.search(cleaned):
+        return False
+    if not _PERIODICAL_MASTHEAD_RE.search(cleaned):
+        return False
+    word_count = len(cleaned.split())
+    if word_count > 10:
+        return False
+    if cleaned.endswith(".") and word_count > 6:
+        return False
+    return True
+
+
+def _supplementary_marker_block_index(
+    blocks: Sequence[Dict[str, Any]],
+    metadata: Optional[Dict[str, Any]],
+    *,
+    allow_author_biography_tail: bool = True,
+) -> Optional[int]:
+    for index, block in enumerate(blocks):
+        marker_text = _block_marker_text(block)
+        if marker_text and _is_standalone_supplementary_marker(marker_text):
+            return index
+        if (
+            block.get("block_type") == "paragraph"
+            and block.get("kind") == "paragraph"
+            and _is_post_story_section_heading(str(block.get("text", "")))
+            and _scene_break_precedes(blocks, index)
+        ):
+            return index
+        if (
+            allow_author_biography_tail
+            and index > 0
+            and block.get("block_type") == "paragraph"
+            and block.get("kind") == "paragraph"
+            and _paragraph_opens_author_biography(str(block.get("text", "")), metadata)
+        ):
+            return index
+    return None
+
+
+def _split_supplementary_tail(
+    title: Optional[str],
+    blocks: Sequence[Dict[str, Any]],
+    *,
+    metadata: Optional[Dict[str, Any]],
+    allow_tail_split: bool,
+    allow_author_biography_tail: bool = True,
+) -> List[Tuple[Optional[str], List[Dict[str, Any]]]]:
+    if not allow_tail_split or not blocks:
+        return [(title, list(blocks))]
+    split_at = _supplementary_marker_block_index(
+        blocks,
+        metadata,
+        allow_author_biography_tail=allow_author_biography_tail,
+    )
+    if split_at is None:
+        return [(title, list(blocks))]
+    main_blocks = list(blocks[:split_at])
+    tail_blocks = list(blocks[split_at:])
+    tail_title: Optional[str] = None
+    tail_content: List[Dict[str, Any]] = tail_blocks
+    if tail_blocks:
+        marker_text = _block_marker_text(tail_blocks[0])
+        if marker_text and (
+            _is_standalone_supplementary_marker(marker_text)
+            or _is_post_story_section_heading(marker_text)
+        ):
+            tail_title = marker_text
+            tail_content = list(tail_blocks[1:])
+        elif tail_blocks[0].get("block_type") == "paragraph":
+            biography_text = str(tail_blocks[0].get("text", ""))
+            if _paragraph_opens_author_biography(biography_text, metadata):
+                tail_title = metadata.get("authors", [None])[0] if metadata else None
+                tail_content = list(tail_blocks)
+    remainder = _split_supplementary_tail(
+        tail_title,
+        tail_content,
+        metadata=metadata,
+        allow_tail_split=True,
+        allow_author_biography_tail=False,
+    )
+    if main_blocks or title:
+        return [(title, main_blocks)] + remainder
+    return remainder or [(title, main_blocks)]
+
+
+def _blocks_to_paragraphs(
+    blocks: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
+    paragraphs: List[Dict[str, Any]] = []
+    headings: List[str] = []
+    scene_breaks: List[Dict[str, Any]] = []
+    for block in blocks:
+        block_type = block.get("block_type")
+        if block_type == "heading":
+            text = _clean_heading(block.get("text"))
+            if text:
+                headings.append(text)
+            continue
+        if block_type == "structural_scene_break":
+            scene_breaks.append(
+                {
+                    "after_paragraph_index": len(paragraphs),
+                    "source": str(block.get("source", "empty structural scene-break element")),
+                }
+            )
+            continue
+        if block_type != "paragraph":
+            continue
+        text = str(block.get("text", ""))
+        if not text:
+            continue
+        paragraphs.append(
+            {
+                "paragraph_id": "p-{:04d}".format(len(paragraphs) + 1),
+                "text": text,
+                "raw_text": str(block.get("raw_text", text)),
+                "kind": block.get("kind", "paragraph"),
+            }
+        )
+    scene_breaks = _clamp_scene_breaks(scene_breaks, len(paragraphs))
+    return paragraphs, headings, scene_breaks
+
+
+def _chapter_from_blocks(
+    title: Optional[str],
+    blocks: Sequence[Dict[str, Any]],
+    *,
+    toc_title: Optional[str],
+    apply_toc_title_lift: bool,
+    source_documents: Sequence[str],
+    spine_start_index: int,
+    spine_end_index: int,
+    spine_count: int,
+    html_signals: Dict[str, Any],
+    metadata: Optional[Dict[str, Any]],
+    issues: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    paragraphs, headings, scene_breaks = _blocks_to_paragraphs(blocks)
+
+    if apply_toc_title_lift:
+        title_key = _fold_text(toc_title or "")
+        removed_leading = 0
+        while paragraphs:
+            first_text = paragraphs[0]["text"]
+            folded = _fold_text(first_text)
+            if (
+                paragraphs[0]["kind"] == "paragraph"
+                and len(first_text) <= 80
+                and title_key
+                and folded
+                and (folded == title_key or folded in title_key)
+            ):
+                headings.append(first_text)
+                paragraphs.pop(0)
+                removed_leading += 1
+                continue
+            break
+        if removed_leading:
+            for marker in scene_breaks:
+                index = marker.get("after_paragraph_index", 0)
+                if isinstance(index, int) and not isinstance(index, bool):
+                    marker["after_paragraph_index"] = max(0, index - removed_leading)
+            for paragraph_number, paragraph in enumerate(paragraphs, start=1):
+                paragraph["paragraph_id"] = "p-{:04d}".format(paragraph_number)
+            scene_breaks = _clamp_scene_breaks(scene_breaks, len(paragraphs))
+
+    headings = _dedupe_strings(headings)
+    if title and _is_intradocument_chapter_marker(title):
+        headings = _dedupe_strings([title, *headings])
+    if not title and headings:
+        title = headings[0]
+    if not title:
+        issues.append(
+            make_issue(
+                WARNING,
+                "missing_chapter_title",
+                "Chapter has no table-of-contents or heading title.",
+                location=source_documents[0],
+            )
+        )
+
+    content_role, classification_reason = _classify_chapter(
+        title=title,
+        headings=headings,
+        paragraphs=paragraphs,
+        html_signals=html_signals,
+        spine_start_index=spine_start_index,
+        spine_count=spine_count,
+        metadata=metadata,
+    )
+
+    return {
+        "title": title,
+        "content_role": content_role,
+        "classification_reason": classification_reason,
+        "headings": headings,
+        "source_documents": list(source_documents),
+        "spine_start_index": spine_start_index,
+        "spine_end_index": spine_end_index,
+        "scene_breaks": scene_breaks,
+        "paragraphs": paragraphs,
+    }
 
 
 def _matches_author_self_profile(
@@ -616,6 +981,13 @@ def _classify_chapter(
     )
     is_late_spine = spine_count > 0 and (spine_start_index / max(1, spine_count)) >= 0.65
 
+    if title and _is_post_story_section_heading(title):
+        return ROLE_SUPPLEMENTARY, "post_story_periodical"
+    if title and _EPIGRAPH_TITLE_RE.match(str(title)):
+        return ROLE_SUPPLEMENTARY, "epigraph_section"
+    if title and _NAVIGATION_HUB_TITLE_RE.match(str(title)):
+        return ROLE_SUPPLEMENTARY, "navigation_hub"
+
     # 1. Explicit supplementary titles/headings (checked before structural so
     #    link-only pages like "Reading Group Guide" are supplementary, not structural).
     if combined_titles and _SUPPLEMENTARY_TITLE_RE.search(combined_titles):
@@ -627,6 +999,11 @@ def _classify_chapter(
 
     # 2. Structural: no prose paragraphs, only headings/title (e.g. PART I, PART II).
     if not prose_paragraphs:
+        if title and (
+            _is_standalone_supplementary_marker(str(title))
+            or _is_post_story_section_heading(str(title))
+        ):
+            return ROLE_SUPPLEMENTARY, "supplementary_heading_only"
         if combined_titles or _STRUCTURAL_TITLE_RE.search(combined_titles):
             return ROLE_STRUCTURAL, "structural_heading_only"
         return ROLE_UNKNOWN, "empty_without_heading"
@@ -676,9 +1053,49 @@ def _propagate_supplementary_sequence(
             chapter["classification_reason"] = "supplementary_sequence_preview"
 
 
-def _extract_document(
-    content: bytes, paragraph_offset: int
-) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]], Dict[str, Any]]:
+def _element_class_names(element: Any) -> set:
+    classes = element.get("class") or []
+    return {str(name).lower() for name in classes}
+
+
+def _is_roman_section_marker_element(element: Any) -> bool:
+    if element.name not in _TEXT_BLOCK_TAGS:
+        return False
+    if _PUBLISHER_SECTION_HEAD_CLASS not in _element_class_names(element):
+        return False
+    text, _ = _element_text(element)
+    cleaned = _WHITESPACE_RE.sub(" ", text).strip()
+    return bool(cleaned and _ROMAN_SECTION_MARKER_RE.match(cleaned))
+
+
+def _is_drop_cap_carrier_element(element: Any, next_element: Any) -> bool:
+    if element.name not in _TEXT_BLOCK_TAGS or next_element is None:
+        return False
+    if next_element.name not in _TEXT_BLOCK_TAGS:
+        return False
+    if _is_roman_section_marker_element(element):
+        return False
+    if element.find(_TEXT_BLOCK_TAGS):
+        return False
+    text, _ = _element_text(element)
+    cleaned = _WHITESPACE_RE.sub(" ", text).strip()
+    if len(cleaned) != 1 or not cleaned.isalpha():
+        return False
+    styled = False
+    for span in element.find_all("span"):
+        class_text = " ".join(span.get("class") or [])
+        if _DROP_CAP_CLASS_RE.search(class_text):
+            styled = True
+            break
+    if not styled:
+        return False
+    next_text, _ = _element_text(next_element)
+    if not next_text or not next_text[0].islower():
+        return False
+    return True
+
+
+def _extract_document_blocks(content: bytes) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", XMLParsedAsHTMLWarning)
         soup = BeautifulSoup(content, "lxml")
@@ -696,40 +1113,101 @@ def _extract_document(
         "link_count": len(body.find_all("a")),
     }
 
-    paragraphs: List[Dict[str, Any]] = []
-    headings: List[str] = []
-    scene_breaks: List[Dict[str, Any]] = []
+    blocks: List[Dict[str, Any]] = []
+    candidates: List[Any] = []
     for element in body.find_all(_BLOCK_TAGS + ("div",)):
         if element.name in ("script", "style", "nav", "header", "footer"):
             continue
         if element.name == "div":
             if _is_scene_break_div(element):
-                scene_breaks.append(
-                    {
-                        "after_paragraph_index": paragraph_offset + len(paragraphs),
-                        "source": "empty structural scene-break element",
-                    }
-                )
+                candidates.append(element)
             continue
         if element.name in _TEXT_BLOCK_TAGS and element.find(_TEXT_BLOCK_TAGS):
             continue
         if element.find_parent(["script", "style", "nav", "header", "footer"]):
             continue
+        candidates.append(element)
+
+    index = 0
+    while index < len(candidates):
+        element = candidates[index]
+        if element.name == "div":
+            blocks.append(
+                {
+                    "block_type": "structural_scene_break",
+                    "source": "empty structural scene-break element",
+                }
+            )
+            index += 1
+            continue
+
+        next_element = candidates[index + 1] if index + 1 < len(candidates) else None
+        if _is_drop_cap_carrier_element(element, next_element):
+            cap_text, cap_raw = _element_text(element)
+            body_text, body_raw = _element_text(next_element)
+            merged_text = cap_text + body_text
+            merged_raw = cap_raw + body_raw
+            blocks.append(
+                {
+                    "block_type": "paragraph",
+                    "text": merged_text,
+                    "raw_text": merged_raw,
+                    "kind": "paragraph",
+                }
+            )
+            index += 2
+            continue
+
         text, raw_text = _element_text(element)
         if not text:
+            index += 1
             continue
-        if element.name in _HEADING_TAGS:
-            headings.append(text)
+        if element.name in _HEADING_TAGS or _is_roman_section_marker_element(element):
+            blocks.append({"block_type": "heading", "text": text})
+            index += 1
             continue
         kind = "scene_break" if _is_scene_break_text(text) else "paragraph"
-        paragraphs.append(
+        blocks.append(
             {
-                "paragraph_id": "p-{:04d}".format(paragraph_offset + len(paragraphs) + 1),
+                "block_type": "paragraph",
                 "text": text,
                 "raw_text": raw_text,
                 "kind": kind,
             }
         )
+        index += 1
+    return blocks, html_signals
+
+
+def _extract_document(
+    content: bytes, paragraph_offset: int
+) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]], Dict[str, Any]]:
+    blocks, html_signals = _extract_document_blocks(content)
+    paragraphs: List[Dict[str, Any]] = []
+    headings: List[str] = []
+    scene_breaks: List[Dict[str, Any]] = []
+    for block in blocks:
+        block_type = block.get("block_type")
+        if block_type == "heading":
+            text = _clean_heading(block.get("text"))
+            if text:
+                headings.append(text)
+        elif block_type == "structural_scene_break":
+            scene_breaks.append(
+                {
+                    "after_paragraph_index": paragraph_offset + len(paragraphs),
+                    "source": str(block.get("source", "empty structural scene-break element")),
+                }
+            )
+        elif block_type == "paragraph":
+            paragraphs.append(
+                {
+                    "paragraph_id": "p-{:04d}".format(paragraph_offset + len(paragraphs) + 1),
+                    "text": block["text"],
+                    "raw_text": block["raw_text"],
+                    "kind": block.get("kind", "paragraph"),
+                }
+            )
     return paragraphs, headings, scene_breaks, html_signals
 
 

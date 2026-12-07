@@ -35,7 +35,9 @@ _REQUIRED_TOP_LEVEL = (
 _CONTROL_CHARACTER_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _REPEATED_WHITESPACE_RE = re.compile(r"[ \t]{2,}|\n{3,}")
 _SUSPICIOUS_MARKUP_RE = re.compile(
-    r"</?[A-Za-z][^>]*>|&[A-Za-z]+;|\b(?:class|style|href|src)\s*="
+    r"</?[A-Za-z][^>]*>|"
+    r"&(?:[a-zA-Z][a-zA-Z0-9]{1,}|#\d+|#x[0-9a-fA-F]+);|"
+    r"\b(?:class|style|href|src)\s*="
 )
 _HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _NAVIGATION_RESIDUE = {
@@ -175,6 +177,7 @@ def _validate_content(
 
     titles: Dict[str, str] = {}
     previous_start: Optional[int] = None
+    previous_end: Optional[int] = None
     chapter_ids = set()
     for chapter_index, chapter in enumerate(chapters, start=1):
         if not isinstance(chapter, Mapping):
@@ -238,17 +241,30 @@ def _validate_content(
             )
 
         start_index = chapter.get("spine_start_index")
+        end_index = chapter.get("spine_end_index")
         if isinstance(start_index, int) and not isinstance(start_index, bool):
-            if previous_start is not None and start_index <= previous_start:
-                issues.append(
-                    make_issue(
-                        WARNING,
-                        "reading_order_anomaly",
-                        "Chapter spine start does not increase in reading order.",
-                        location=location,
+            if previous_start is not None:
+                out_of_order = start_index < previous_start
+                if not out_of_order and start_index == previous_start:
+                    same_span = (
+                        isinstance(end_index, int)
+                        and not isinstance(end_index, bool)
+                        and previous_end is not None
+                        and end_index == previous_end
                     )
-                )
+                    out_of_order = not same_span
+                if out_of_order:
+                    issues.append(
+                        make_issue(
+                            WARNING,
+                            "reading_order_anomaly",
+                            "Chapter spine start does not increase in reading order.",
+                            location=location,
+                        )
+                    )
             previous_start = start_index
+            if isinstance(end_index, int) and not isinstance(end_index, bool):
+                previous_end = end_index
 
         source_documents = chapter.get("source_documents")
         if not isinstance(source_documents, list) or not source_documents:

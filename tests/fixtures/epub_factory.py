@@ -137,6 +137,194 @@ def build_epub2(path: Path) -> Path:
     return path
 
 
+def build_epub2_single_document_chapters(path: Path) -> Path:
+    """EPUB 2 book whose TOC spans one title page plus a multi-chapter body file."""
+    book = epub.EpubBook()
+    book.set_identifier("urn:uuid:novellm-fixture-intradoc")
+    book.set_title("The Harbor Charter")
+    book.set_language("en")
+    book.add_author("C. Fixture")
+    book.version = "2.0"
+
+    titlepage = _document(
+        book,
+        "titlepage.xhtml",
+        "Title Page",
+        "<p>Publisher blurb for the invented harbor tale.</p>",
+    )
+    body = _document(
+        book,
+        "main.xhtml",
+        "Start",
+        "<p>Copyright synthetic fixture only.</p>"
+        "<p>Dedication to invented readers everywhere.</p>"
+        "<p>Prologue</p>"
+        "<p>The tide turned before dawn and left the piers shining.</p>"
+        "<p>Chapter 1</p>"
+        "<p>Mara counted lanterns until the harbor master arrived.</p>"
+        "<div class=\"scene_break\"></div>"
+        "<p>She wrote the hour beside the first crate.</p>"
+        "<h3>Chapter 2</h3>"
+        "<p>By noon the charter fleet had returned with salted rope.</p>"
+        "<p>Epilogue</p>"
+        "<p>Years later the harbor bells still rang at dusk.</p>"
+        "<p>About the Author</p>"
+        "<p>C. Fixture writes invented nautical fiction and lives in Colorado.</p>"
+        "<p>Also By C. Fixture</p>"
+        "<p>Earlier invented novel one.</p>"
+        "<p>Earlier invented novel two.</p>",
+    )
+    for item in (titlepage, body):
+        book.add_item(item)
+    book.toc = (epub.Link("titlepage.xhtml", "Start", "start"),)
+    book.add_item(epub.EpubNcx())
+    book.spine = [titlepage.id, body.id]
+    epub.write_epub(str(path), book)
+    _rewrite_package_version(path, "2.0")
+    return path
+
+
+def build_epub2_epigraph_chapter(path: Path) -> Path:
+    book = epub.EpubBook()
+    book.set_identifier("urn:uuid:novellm-fixture-epigraph")
+    book.set_title("Epigraph Fixture")
+    book.set_language("en")
+    book.add_author("E. Fixture")
+    book.version = "2.0"
+    chapter = _document(
+        book,
+        "epigraph.xhtml",
+        "Epigraph",
+        '<p class="epigraph"><i>The invented tide turned quietly.</i></p>'
+        '<p><i>—E. Fixture</i></p>',
+    )
+    book.add_item(chapter)
+    book.toc = (epub.Link("epigraph.xhtml", "Epigraph", "epigraph"),)
+    book.add_item(epub.EpubNcx())
+    book.spine = [chapter.id]
+    epub.write_epub(str(path), book)
+    _rewrite_package_version(path, "2.0")
+    return path
+
+
+def build_epub2_welcome_hub_page(path: Path) -> Path:
+    book = epub.EpubBook()
+    book.set_identifier("urn:uuid:novellm-fixture-welcome-hub")
+    book.set_title("Welcome Hub Fixture")
+    book.set_language("en")
+    book.add_author("W. Fixture")
+    book.version = "2.0"
+    hub = _document(
+        book,
+        "welcome.xhtml",
+        "Welcome",
+        '<p><a href="body.xhtml"><span>Begin Reading</span></a></p>'
+        '<p><a href="toc.xhtml"><span>Table of Contents</span></a></p>'
+        '<p><a href="copy.xhtml"><span>Copyright Page</span></a></p>',
+    )
+    book.add_item(hub)
+    book.toc = (epub.Link("welcome.xhtml", "Welcome", "welcome"),)
+    book.add_item(epub.EpubNcx())
+    book.spine = [hub.id]
+    epub.write_epub(str(path), book)
+    _rewrite_package_version(path, "2.0")
+    return path
+
+
+def build_epub2_epilogue_publisher_nav(path: Path) -> Path:
+    book = epub.EpubBook()
+    book.set_identifier("urn:uuid:novellm-fixture-epilogue-nav")
+    book.set_title("Epilogue Nav Fixture")
+    book.set_language("en")
+    book.add_author("N. Fixture")
+    book.version = "2.0"
+    epilogue = _document(
+        book,
+        "epilogue.xhtml",
+        "Epilogue",
+        "<h1>Epilogue</h1>"
+        "<p>The harbor lamps burned through the storm.</p>"
+        "<p>Mara closed the ledger and walked home alone.</p>"
+        "<p><b>Contents</b></p>"
+        '<p><a href="cover.xhtml"><span>Front Cover Image</span></a></p>'
+        '<p><a href="also.xhtml"><span>Also by N. Fixture</span></a></p>'
+        '<p><a href="copy.xhtml"><span>Copyright</span></a></p>',
+    )
+    book.add_item(epilogue)
+    book.toc = (epub.Link("epilogue.xhtml", "Epilogue", "epilogue"),)
+    book.add_item(epub.EpubNcx())
+    book.spine = [epilogue.id]
+    epub.write_epub(str(path), book)
+    _rewrite_package_version(path, "2.0")
+    return path
+
+
+def build_epub2_drop_cap_and_roman_markers(path: Path) -> Path:
+    """EPUB 2 document with publisher roman markers, drop caps, italic, and prose."""
+    book = epub.EpubBook()
+    book.set_identifier("urn:uuid:novellm-fixture-drop-cap")
+    book.set_title("Drop Cap Fixture")
+    book.set_language("en")
+    book.add_author("D. Fixture")
+    book.version = "2.0"
+
+    chapter = _document(
+        book,
+        "chapter.xhtml",
+        "Chapter",
+        '<p class="x05-head-a"><span class="underline">i</span></p>'
+        '<p class="x01-fm-front-sales-body-fl">On the invented quay the lamps burned low.</p>'
+        '<p class="dropcap"><span class="underline">T</span></p>'
+        '<p class="x01-fm-front-sales-body-fl">he tide rose before dawn.</p>'
+        '<p><i>A standalone italic aside about the harbor bells.</i></p>'
+        '<p>Elowen counted the crates and waited.</p>',
+    )
+    book.add_item(chapter)
+    book.toc = (epub.Link("chapter.xhtml", "Chapter", "chapter"),)
+    book.add_item(epub.EpubNcx())
+    book.spine = [chapter.id]
+    epub.write_epub(str(path), book)
+    _rewrite_package_version(path, "2.0")
+    return path
+
+
+def build_epub2_epilogue_post_story_section(path: Path) -> Path:
+    """EPUB 2 book exercising in-story datelines vs post-story masthead splits."""
+    book = epub.EpubBook()
+    book.set_identifier("urn:uuid:novellm-fixture-post-story")
+    book.set_title("Lantern Cove Dispatch")
+    book.set_language("en")
+    book.add_author("Alex Fixture")
+    book.version = "2.0"
+
+    titlepage = _document(book, "titlepage.xhtml", "Title Page", "<p>Fixture title page.</p>")
+    body = _document(
+        book,
+        "main.xhtml",
+        "Start",
+        "<p>Epilogue</p>"
+        "<p>The harbor office was quiet after midnight.</p>"
+        "<p>The Lantern Cove Dispatch, 15 April 1820</p>"
+        "<p>Mara laughed when the column named her cat the mayor.</p>"
+        "<p>She folded the paper and tucked it into her coat.</p>"
+        "<p>* * *</p>"
+        "<p>At dawn she set her quill to paper and wrote.</p>"
+        "<p>The Lantern Cove Dispatch</p>"
+        "<p>22 April 1820</p>"
+        "<p>Gentle Reader, the cove remained calm through the storm.</p>"
+        "<p>ALEX FIXTURE learned to read on deck before learning to walk.</p>"
+        "<p>The author of twelve invented novels for Test Press lives in Colorado.</p>",
+    )
+    for item in (titlepage, body):
+        book.add_item(item)
+    book.toc = (epub.Link("titlepage.xhtml", "Start", "start"),)
+    book.add_item(epub.EpubNcx())
+    book.spine = [titlepage.id, body.id]
+    epub.write_epub(str(path), book)
+    _rewrite_package_version(path, "2.0")
+    return path
+
+
 def build_epub3(path: Path) -> Path:
     """Write a small EPUB 3 book with a navigation document and front matter."""
     book = epub.EpubBook()

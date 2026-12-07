@@ -8,7 +8,7 @@ from novellm.corpus.epub import extract_epub
 from novellm.corpus.io import write_json_atomic
 from novellm.corpus.statistics import book_statistics, corpus_statistics, word_tokens
 from novellm.corpus.validation import load_and_validate, validate_book
-from tests.fixtures.epub_factory import build_epub2
+from tests.fixtures.epub_factory import build_epub2, build_epub2_single_document_chapters
 
 
 def _valid_book(tmp_path: Path):
@@ -50,6 +50,25 @@ def test_validation_reports_schema_and_content_problems(tmp_path: Path) -> None:
     assert "duplicate_chapter_id" in codes
 
 
+def test_suspicious_markup_allows_ampersand_in_prose_but_flags_entities(tmp_path: Path) -> None:
+    book = _valid_book(tmp_path)
+    chapter = book["chapters"][0]
+    location = "chapter:{}:p-0001".format(chapter["chapter_id"])
+
+    book["chapters"][0]["paragraphs"][0]["text"] = (
+        "She stopped at the A&P before driving to the JCPenney fitting room."
+    )
+    clean = validate_book(book)
+    assert "suspicious_markup" not in {issue["code"] for issue in clean["issues"]}
+
+    book["chapters"][0]["paragraphs"][0]["text"] = "A literal &amp; entity in prose."
+    dirty = validate_book(book)
+    assert any(
+        issue["code"] == "suspicious_markup" and issue["location"] == location
+        for issue in dirty["issues"]
+    )
+
+
 def test_validation_flags_raw_markup_and_control_characters(tmp_path: Path) -> None:
     book = _valid_book(tmp_path)
     book["chapters"][0]["paragraphs"][0]["text"] = "<p>bad &amp; text</p>\x00"
@@ -61,9 +80,50 @@ def test_validation_flags_raw_markup_and_control_characters(tmp_path: Path) -> N
     assert "control_character" in codes
 
 
+def test_intradocument_chapters_share_spine_without_reading_order_warning(
+    tmp_path: Path,
+) -> None:
+    book = extract_epub(
+        build_epub2_single_document_chapters(tmp_path / "harbor.epub"),
+        processed_at_utc="2026-01-01T00:00:00Z",
+    )
+    starts = [chapter["spine_start_index"] for chapter in book["chapters"]]
+    assert len(set(starts)) == 1
+
+    report = validate_book(book, validated_at_utc="2026-01-01T00:00:00Z")
+    codes = {issue["code"] for issue in report["issues"]}
+    assert "reading_order_anomaly" not in codes
+
+
+def test_separate_spine_documents_keep_increasing_starts(tmp_path: Path) -> None:
+    book = extract_epub(
+        build_epub2(tmp_path / "lantern.epub"),
+        processed_at_utc="2026-01-01T00:00:00Z",
+    )
+    starts = [chapter["spine_start_index"] for chapter in book["chapters"]]
+    assert starts == sorted(starts)
+    assert len(set(starts)) == len(starts)
+
+    report = validate_book(book, validated_at_utc="2026-01-01T00:00:00Z")
+    codes = {issue["code"] for issue in report["issues"]}
+    assert "reading_order_anomaly" not in codes
+
+
 def test_validation_reports_missing_source_and_reading_order(tmp_path: Path) -> None:
     book = _valid_book(tmp_path)
     book["chapters"][1]["spine_start_index"] = 0
+
+    report = validate_book(book)
+
+    assert "reading_order_anomaly" in {issue["code"] for issue in report["issues"]}
+
+
+def test_validation_warns_when_equal_spine_start_has_different_end(tmp_path: Path) -> None:
+    book = _valid_book(tmp_path)
+    first = book["chapters"][0]
+    second = book["chapters"][1]
+    second["spine_start_index"] = first["spine_start_index"]
+    second["spine_end_index"] = first["spine_end_index"] + 1
 
     report = validate_book(book)
 
