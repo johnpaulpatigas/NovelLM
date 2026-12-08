@@ -10,7 +10,10 @@ import pytest
 import torch
 
 from novellm.generation import (
+    GENERATED_PARAGRAPH_BREAK,
     GenerationConfig,
+    apply_generation_sampling_masks,
+    decode_generated_tokens,
     generate_text,
     load_model_for_generation,
     make_generator,
@@ -18,12 +21,19 @@ from novellm.generation import (
 )
 from novellm.model import NovelLM, TransformerConfig
 from novellm.tokenizer import ByteTokenizer, save_tokenizer
-from novellm.tokenizer.special_tokens import EOS_TOKEN, PAD_TOKEN
+from novellm.tokenizer.special_tokens import (
+    BOS_TOKEN,
+    EOS_TOKEN,
+    PAD_TOKEN,
+    SEP_TOKEN,
+)
 from novellm.training.checkpoint import (
     CHECKPOINT_FORMAT,
     CHECKPOINT_FORMAT_VERSION,
     save_transformer_checkpoint,
+    tokenizer_identity_from_artifact,
 )
+from tests.test_bpe import train_bpe
 
 
 def _small_model(max_seq_len: int = 16, vocab_size: int = 260) -> NovelLM:
@@ -48,7 +58,11 @@ def _small_model(max_seq_len: int = 16, vocab_size: int = 260) -> NovelLM:
     return model
 
 
-def _write_synthetic_checkpoint(path: Path, model: NovelLM) -> Path:
+def _write_synthetic_checkpoint(
+    path: Path, model: NovelLM, tokenizer_path: Path
+) -> Path:
+    save_tokenizer(ByteTokenizer(), tokenizer_path)
+    tokenizer_identity = tokenizer_identity_from_artifact(tokenizer_path)
     payload = {
         "format": CHECKPOINT_FORMAT,
         "format_version": CHECKPOINT_FORMAT_VERSION,
@@ -86,7 +100,7 @@ def _write_synthetic_checkpoint(path: Path, model: NovelLM) -> Path:
         "history": [],
         "rng_state": {},
         "dataset_identity": {"fingerprint": "synthetic"},
-        "tokenizer_identity": {"vocab_size": model.config.vocab_size},
+        "tokenizer_identity": tokenizer_identity,
         "environment": {"device": "cpu"},
     }
     save_transformer_checkpoint(path, payload)
@@ -247,6 +261,7 @@ def test_special_tokens_pad_never_generated_and_eos_stops() -> None:
     model = _small_model()
     tokenizer = ByteTokenizer()
     pad_id = tokenizer.special_tokens.id_for_token(PAD_TOKEN)
+    bos_id = tokenizer.special_tokens.id_for_token(BOS_TOKEN)
     eos_id = tokenizer.special_tokens.id_for_token(EOS_TOKEN)
 
     # Bias the model's output logits heavily toward EOS.
@@ -269,16 +284,86 @@ def test_special_tokens_pad_never_generated_and_eos_stops() -> None:
     assert res.generated_token_count == 0
     assert EOS_TOKEN not in res.text
     assert PAD_TOKEN not in res.text
+    assert BOS_TOKEN not in res.generated_text
     assert pad_id != eos_id
+    assert bos_id != eos_id
+
+
+def test_sampling_masks_suppress_pad_and_bos_but_not_sep() -> None:
+    model = _small_model()
+    tokenizer = ByteTokenizer()
+    vocab_size = model.config.vocab_size
+    pad_id = tokenizer.special_tokens.id_for_token(PAD_TOKEN)
+    bos_id = tokenizer.special_tokens.id_for_token(BOS_TOKEN)
+    sep_id = tokenizer.special_tokens.id_for_token(SEP_TOKEN)
+
+    logits = torch.zeros(vocab_size, dtype=torch.float32)
+    logits[pad_id] = 100.0
+    logits[bos_id] = 90.0
+    logits[sep_id] = 80.0
+    logits[65] = 10.0
+    masked = logits.clone()
+    apply_generation_sampling_masks(masked, model, tokenizer)
+    assert sample_next_token(masked, greedy=True) == sep_id
+
+    logits[sep_id] = 5.0
+    masked = logits.clone()
+    apply_generation_sampling_masks(masked, model, tokenizer)
+    assert sample_next_token(masked, greedy=True) == 65
+
+
+def test_decode_generated_tokens_sep_flushes_paragraph_boundary() -> None:
+    tokenizer = ByteTokenizer()
+    sep_id = tokenizer.special_tokens.id_for_token(SEP_TOKEN)
+    left = tokenizer.encode("Left")
+    right = tokenizer.encode("Right")
+    decoded = decode_generated_tokens(tokenizer, left + [sep_id] + right)
+    assert decoded == "Left" + GENERATED_PARAGRAPH_BREAK + "Right"
+
+
+def test_decode_generated_tokens_omits_pad_bos_eos_and_flushes_at_sep() -> None:
+    tokenizer = ByteTokenizer()
+    pad_id = tokenizer.special_tokens.id_for_token(PAD_TOKEN)
+    bos_id = tokenizer.special_tokens.id_for_token(BOS_TOKEN)
+    eos_id = tokenizer.special_tokens.id_for_token(EOS_TOKEN)
+    sep_id = tokenizer.special_tokens.id_for_token(SEP_TOKEN)
+    stream = (
+        tokenizer.encode("A")
+        + [bos_id, pad_id]
+        + tokenizer.encode("B")
+        + [sep_id]
+        + tokenizer.encode("C")
+        + [eos_id]
+    )
+    decoded = decode_generated_tokens(tokenizer, stream)
+    assert decoded == "AB" + GENERATED_PARAGRAPH_BREAK + "C"
+    assert PAD_TOKEN not in decoded
+    assert BOS_TOKEN not in decoded
+    assert EOS_TOKEN not in decoded
+    assert SEP_TOKEN not in decoded
+
+
+def test_decode_generated_tokens_bpe_sep_avoids_cross_paragraph_byte_glue() -> None:
+    paragraphs = ["alpha block", "beta block"] * 4
+    tok, _ = train_bpe(paragraphs, target_vocab_size=280, min_frequency=2)
+    sep_id = tok.special_token_id(SEP_TOKEN)
+    left = tok.encode("first")
+    right = tok.encode("second")
+    glued = decode_generated_tokens(tok, left + [sep_id] + right)
+    naive = tok.decode(left + [sep_id] + right)
+    assert GENERATED_PARAGRAPH_BREAK in glued
+    assert naive == "firstsecond" or "firstsecond" in naive.replace(" ", "")
+    assert glued == "first" + GENERATED_PARAGRAPH_BREAK + "second"
 
 
 def test_checkpoint_loading_and_vocab_mismatch(tmp_path: Path) -> None:
     model = _small_model(vocab_size=260)
-    ckpt_path = _write_synthetic_checkpoint(tmp_path / "ckpt.pt", model)
+    tok_path = tmp_path / "tokenizer.json"
+    ckpt_path = _write_synthetic_checkpoint(tmp_path / "ckpt.pt", model, tok_path)
     tokenizer = ByteTokenizer()
 
     loaded_model, _ = load_model_for_generation(
-        ckpt_path, tokenizer=tokenizer, device="cpu"
+        ckpt_path, tokenizer=tokenizer, tokenizer_path=tok_path, device="cpu"
     )
     res = generate_text(
         loaded_model,
@@ -292,6 +377,37 @@ def test_checkpoint_loading_and_vocab_mismatch(tmp_path: Path) -> None:
     bad_model = _small_model(vocab_size=300)
     with pytest.raises(ValueError, match="vocab_size"):
         generate_text(bad_model, tokenizer, "Rain")
+
+
+def test_checkpoint_rejects_tokenizer_with_matching_vocab_but_different_identity(
+    tmp_path: Path,
+) -> None:
+    model = _small_model(vocab_size=260)
+    tok_path = tmp_path / "tokenizer.json"
+    ckpt_path = _write_synthetic_checkpoint(tmp_path / "ckpt.pt", model, tok_path)
+    other_path = tmp_path / "other.json"
+    save_tokenizer(ByteTokenizer(), other_path)
+
+    tokenizer = ByteTokenizer()
+    with pytest.raises(ValueError, match="tokenizer_identity"):
+        load_model_for_generation(
+            ckpt_path,
+            tokenizer=tokenizer,
+            tokenizer_path=other_path,
+            device="cpu",
+        )
+
+
+def test_load_model_requires_tokenizer_path_when_tokenizer_provided(
+    tmp_path: Path,
+) -> None:
+    model = _small_model(vocab_size=260)
+    tok_path = tmp_path / "tokenizer.json"
+    ckpt_path = _write_synthetic_checkpoint(tmp_path / "ckpt.pt", model, tok_path)
+    with pytest.raises(ValueError, match="tokenizer_path is required"):
+        load_model_for_generation(
+            ckpt_path, tokenizer=ByteTokenizer(), device="cpu"
+        )
 
 
 @pytest.mark.skipif(
@@ -313,9 +429,8 @@ def test_mps_generation() -> None:
 
 def test_cli_transformer_generate_and_output_file(tmp_path: Path) -> None:
     model = _small_model(vocab_size=260)
-    ckpt_path = _write_synthetic_checkpoint(tmp_path / "ckpt.pt", model)
     tok_path = tmp_path / "tokenizer.json"
-    save_tokenizer(ByteTokenizer(), tok_path)
+    ckpt_path = _write_synthetic_checkpoint(tmp_path / "ckpt.pt", model, tok_path)
     out_path = tmp_path / "out" / "generated.txt"
 
     proc = subprocess.run(

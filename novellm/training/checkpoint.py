@@ -165,6 +165,106 @@ def _tokenizer_identity_matches(
     return True
 
 
+_BYTE_ALGORITHM_VERSION = "novellm-byte-v1"
+
+
+def tokenizer_identity_from_artifact(
+    tokenizer_path: Union[str, Path],
+    *,
+    tokenizer: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Build checkpoint-compatible tokenizer identity from a serialized artifact."""
+    from novellm.corpus.io import read_json, sha256_file
+    from novellm.tokenizer import BPETokenizer, ByteTokenizer, load_tokenizer
+
+    source = Path(tokenizer_path)
+    if tokenizer is None:
+        tokenizer = load_tokenizer(source)
+    payload = read_json(source)
+    if not isinstance(payload, Mapping):
+        raise ValueError(
+            "Tokenizer artifact at {!r} must be a JSON object.".format(source)
+        )
+    integrity = payload.get("integrity")
+    if not isinstance(integrity, Mapping):
+        raise ValueError(
+            "Tokenizer artifact at {!r} is missing an integrity object.".format(source)
+        )
+    integrity_digest = integrity.get("digest")
+    if not isinstance(integrity_digest, str) or not integrity_digest:
+        raise ValueError(
+            "Tokenizer artifact at {!r} has an invalid integrity digest.".format(source)
+        )
+
+    if isinstance(tokenizer, BPETokenizer):
+        training_config = tokenizer.training_config or {}
+        algorithm_version = training_config.get("algorithm_version")
+        if not isinstance(algorithm_version, str) or not algorithm_version:
+            raise ValueError(
+                "BPE tokenizer at {!r} does not record algorithm_version in "
+                "training_config.".format(source)
+            )
+        learned_merges = len(tokenizer.merges)
+    elif isinstance(tokenizer, ByteTokenizer):
+        algorithm_version = _BYTE_ALGORITHM_VERSION
+        learned_merges = 0
+    else:
+        raise TypeError(
+            "tokenizer must be a ByteTokenizer or BPETokenizer; got {!r}.".format(
+                type(tokenizer).__name__
+            )
+        )
+
+    return {
+        "path": str(source.resolve()),
+        "identifier": source.stem,
+        "sha256": sha256_file(source),
+        "integrity_digest": integrity_digest,
+        "format": str(payload.get("format")),
+        "format_version": int(payload.get("format_version")),
+        "algorithm_version": algorithm_version,
+        "vocab_size": tokenizer.vocab_size,
+        "base_vocabulary_size": tokenizer.base_vocabulary_size,
+        "special_tokens": [
+            {"token": special.token, "id": special.id}
+            for special in tokenizer.special_tokens.tokens
+        ],
+        "learned_merges": learned_merges,
+    }
+
+
+def validate_generation_tokenizer_identity(
+    saved: Mapping[str, Any],
+    current: Mapping[str, Any],
+) -> None:
+    """Reject a loaded tokenizer whose identity does not match the checkpoint."""
+    if not isinstance(saved, Mapping):
+        raise ValueError("Checkpoint tokenizer_identity must be an object.")
+    keys_to_check = tuple(
+        key for key in _TOKENIZER_IDENTITY_KEYS if key in saved
+    )
+    if not keys_to_check:
+        vocab = saved.get("vocab_size")
+        if vocab is not None:
+            keys_to_check = ("vocab_size",)
+
+    mismatches: list[str] = []
+    for key in keys_to_check:
+        saved_value = saved.get(key)
+        current_value = current.get(key)
+        if saved_value != current_value:
+            mismatches.append(
+                "{}: checkpoint has {!r}, tokenizer has {!r}.".format(
+                    key, saved_value, current_value
+                )
+            )
+    if mismatches:
+        raise ValueError(
+            "Tokenizer does not match the checkpoint tokenizer_identity: "
+            + " ".join(mismatches)
+        )
+
+
 def _validate_model_config(payload: Any) -> None:
     if not isinstance(payload, Mapping):
         raise ValueError("Checkpoint model configuration must be an object.")

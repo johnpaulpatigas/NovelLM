@@ -585,6 +585,7 @@ def _run_transformer_generate(args: argparse.Namespace) -> None:
     model, _ = load_model_for_generation(
         args.checkpoint,
         tokenizer=tokenizer,
+        tokenizer_path=args.tokenizer,
         device=args.device,
     )
     config = GenerationConfig(
