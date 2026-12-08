@@ -35,7 +35,7 @@ def hidden_states(model: NovelLM, ids: torch.Tensor, mask: torch.Tensor):
     )
     states = [hidden]
     for block in model.blocks:
-        hidden, _ = block(hidden, attention_mask=mask)
+        hidden, _, _ = block(hidden, attention_mask=mask)
         states.append(hidden)
     return states
 
@@ -276,7 +276,7 @@ def test_padding_cannot_be_attended_to_as_a_key() -> None:
     token_embeddings = model.token_embedding(ids)
     hidden = token_embeddings + model.positional_embedding(token_embeddings)
     for layer, block in enumerate(model.blocks):
-        hidden, weights = block(hidden, attention_mask=mask, return_attention=True)
+        hidden, weights, _ = block(hidden, attention_mask=mask, return_attention=True)
         assert weights is not None
         for row in range(ids.shape[0]):
             padding = (mask[row] == 0).nonzero(as_tuple=False).flatten()
@@ -305,6 +305,27 @@ def test_fully_masked_rows_produce_finite_logits() -> None:
     ids = torch.tensor([[1, 2, 3, 4]])
     logits = model(ids, attention_mask=torch.zeros_like(ids))
     assert torch.isfinite(logits).all()
+
+
+def test_forward_with_kv_cache_matches_full_forward() -> None:
+    torch.manual_seed(0)
+    model = NovelLM(small_config()).eval()
+    ids = torch.tensor([[3, 7, 2, 5]])
+    full_logits = model(ids)
+    cached_logits, past = model.forward_with_kv_cache(ids, None, position_offset=0)
+    assert torch.allclose(full_logits, cached_logits, atol=1e-6)
+
+    incremental_logits, _ = model.forward_with_kv_cache(
+        ids[:, -1:],
+        past,
+        position_offset=ids.shape[1],
+    )
+    extended = torch.cat([ids, ids[:, -1:]], dim=1)
+    assert torch.allclose(
+        model(extended)[:, -1, :],
+        incremental_logits[:, -1, :],
+        atol=1e-6,
+    )
 
 
 def test_fully_masked_rows_backward_produces_finite_gradients() -> None:

@@ -336,13 +336,29 @@ def test_special_tokens_pad_never_generated_and_eos_stops() -> None:
 
     # Bias the model's output logits heavily toward EOS.
     orig_forward = model.forward
+    orig_cached = model.forward_with_kv_cache
 
-    def _eos_forward(input_ids: torch.Tensor) -> torch.Tensor:
-        logits = orig_forward(input_ids)
+    def _bias_eos(logits: torch.Tensor) -> torch.Tensor:
+        logits = logits.clone()
         logits[..., eos_id] = 100.0
         return logits
 
+    def _eos_forward(input_ids: torch.Tensor) -> torch.Tensor:
+        return _bias_eos(orig_forward(input_ids))
+
+    def _eos_forward_cached(
+        token_ids: torch.Tensor,
+        past_key_values,
+        *,
+        position_offset: int = 0,
+    ):
+        logits, present = orig_cached(
+            token_ids, past_key_values, position_offset=position_offset
+        )
+        return _bias_eos(logits), present
+
     model.forward = _eos_forward  # type: ignore[method-assign]
+    model.forward_with_kv_cache = _eos_forward_cached  # type: ignore[method-assign]
 
     res = generate_text(
         model,

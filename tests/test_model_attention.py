@@ -7,7 +7,14 @@ from novellm.model.attention import (
     CausalSelfAttention,
     MultiHeadCausalSelfAttention,
     create_causal_mask,
+    create_decoder_causal_mask,
 )
+
+
+def test_decoder_causal_mask_single_query_sees_all_keys() -> None:
+    mask = create_decoder_causal_mask(1, 5)
+    assert mask.shape == (1, 1, 1, 5)
+    assert torch.equal(mask[0, 0, 0], torch.ones(5, dtype=torch.bool))
 
 
 def test_causal_mask_blocks_future_positions() -> None:
@@ -136,7 +143,7 @@ def test_multi_head_attention_fully_masked_rows_have_finite_gradients() -> None:
     x = torch.randn(2, 5, 16, requires_grad=True)
     fully_masked = torch.zeros(2, 5, dtype=torch.long)
 
-    out, weights = mha(x, attention_mask=fully_masked, return_attention=True)
+    out, weights, _ = mha(x, attention_mask=fully_masked, return_attention=True)
     assert torch.isfinite(out).all()
     assert weights is not None
     assert torch.allclose(weights, torch.zeros_like(weights), atol=1e-7)
@@ -163,7 +170,7 @@ def test_multi_head_attention_shape_and_causality() -> None:
     torch.manual_seed(0)
     mha = MultiHeadCausalSelfAttention(d_model=16, n_heads=4, dropout=0.0)
     x = torch.randn(2, 6, 16)
-    out, weights = mha(x, return_attention=True)
+    out, weights, _ = mha(x, return_attention=True)
     assert out.shape == (2, 6, 16)
     assert weights is not None
     assert weights.shape == (2, 4, 6, 6)
@@ -177,7 +184,7 @@ def test_multi_head_attention_key_padding_mask() -> None:
     mha = MultiHeadCausalSelfAttention(d_model=16, n_heads=4, dropout=0.0)
     x = torch.randn(2, 5, 16)
     key_padding = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 0, 0, 0]])
-    _, weights = mha(x, attention_mask=key_padding, return_attention=True)
+    _, weights, _ = mha(x, attention_mask=key_padding, return_attention=True)
     assert weights is not None
     assert torch.allclose(weights[0, :, :, 3:], torch.zeros(4, 5, 2), atol=1e-7)
     assert torch.allclose(weights[1, :, :, 2:], torch.zeros(4, 5, 3), atol=1e-7)
@@ -192,7 +199,7 @@ def test_multi_head_attention_gradients() -> None:
     torch.manual_seed(0)
     mha = MultiHeadCausalSelfAttention(d_model=12, n_heads=3, dropout=0.0)
     x = torch.randn(2, 4, 12, requires_grad=True)
-    out, _ = mha(x)
+    out, _, _ = mha(x)
     out.sum().backward()
     assert x.grad is not None
     assert torch.isfinite(x.grad).all()

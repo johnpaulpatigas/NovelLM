@@ -11,7 +11,7 @@ is implemented here.
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 from torch import Tensor, nn
 
@@ -73,8 +73,9 @@ class TransformerBlock(nn.Module):
         x: Tensor,
         attention_mask: Optional[Tensor] = None,
         *,
+        past_key_value: Optional[Tuple[Tensor, Tensor]] = None,
         return_attention: bool = False,
-    ) -> Tuple[Tensor, Optional[Tensor]]:
+    ) -> Tuple[Tensor, Optional[Tensor], Optional[Tuple[Tensor, Tensor]]]:
         if not isinstance(x, Tensor):
             raise TypeError("x must be a torch.Tensor.")
         if x.ndim != 3 or x.shape[-1] != self.config.d_model:
@@ -85,13 +86,14 @@ class TransformerBlock(nn.Module):
             )
 
         attention_input = self.ln1(x)
-        attention_output, attention_weights = self.self_attention(
+        attention_output, attention_weights, present = self.self_attention(
             attention_input,
             attention_mask=attention_mask,
+            past_key_value=past_key_value,
             return_attention=return_attention,
         )
         x = x + attention_output
 
         feed_forward_input = self.ln2(x)
         x = x + self.feed_forward(feed_forward_input)
-        return x, attention_weights
+        return x, attention_weights, present

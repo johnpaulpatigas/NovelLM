@@ -18,7 +18,7 @@ implement an optimizer, training loop, checkpoint format, or generation.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from torch import Tensor, nn
 
@@ -124,18 +124,91 @@ class NovelLM(nn.Module):
             Raw logits with shape ``[B, T, vocab_size]``. No softmax is
             applied.
         """
+        logits, _ = self._forward_hidden(
+            token_ids,
+            attention_mask=attention_mask,
+            past_key_values=None,
+            position_offset=0,
+            return_past_key_values=False,
+        )
+        return logits
+
+    def _embed_tokens(
+        self,
+        token_ids: Tensor,
+        *,
+        position_offset: int,
+    ) -> Tensor:
         token_embeddings = self.token_embedding(token_ids)
-        position_embeddings = self.positional_embedding(token_embeddings)
-        hidden = self.embedding_dropout(token_embeddings + position_embeddings)
+        position_embeddings = self.positional_embedding(
+            token_embeddings, position_offset=position_offset
+        )
+        return self.embedding_dropout(token_embeddings + position_embeddings)
+
+    def _forward_hidden(
+        self,
+        token_ids: Tensor,
+        *,
+        attention_mask: Optional[Tensor],
+        past_key_values: Optional[List[Optional[Tuple[Tensor, Tensor]]]],
+        position_offset: int,
+        return_past_key_values: bool,
+    ) -> Tuple[Tensor, Optional[List[Tuple[Tensor, Tensor]]]]:
+        hidden = self._embed_tokens(token_ids, position_offset=position_offset)
 
         if attention_mask is not None:
             self._validate_attention_mask(attention_mask, token_ids)
 
-        for block in self.blocks:
-            hidden, _ = block(hidden, attention_mask=attention_mask)
+        next_past: Optional[List[Tuple[Tensor, Tensor]]] = (
+            [] if return_past_key_values else None
+        )
+        for layer_index, block in enumerate(self.blocks):
+            layer_past = None
+            if past_key_values is not None:
+                layer_past = past_key_values[layer_index]
+            hidden, _, present = block(
+                hidden,
+                attention_mask=attention_mask,
+                past_key_value=layer_past,
+                return_attention=False,
+            )
+            if next_past is not None:
+                assert present is not None
+                next_past.append(present)
 
         hidden = self.final_norm(hidden)
-        return self.vocabulary_projection(hidden)
+        logits = self.vocabulary_projection(hidden)
+        return logits, next_past
+
+    def forward_with_kv_cache(
+        self,
+        token_ids: Tensor,
+        past_key_values: Optional[List[Tuple[Tensor, Tensor]]] = None,
+        *,
+        position_offset: int = 0,
+    ) -> Tuple[Tensor, List[Tuple[Tensor, Tensor]]]:
+        """Run a forward pass suitable for autoregressive decoding with a KV cache.
+
+        ``token_ids`` may be a full prompt prefix (prefill) or a single new token.
+        ``position_offset`` is the absolute position index of ``token_ids[:, 0]``.
+        """
+        if past_key_values is not None and len(past_key_values) != len(self.blocks):
+            raise ValueError(
+                "past_key_values must have one entry per Transformer block."
+            )
+        past_list: Optional[List[Optional[Tuple[Tensor, Tensor]]]] = None
+        if past_key_values is not None:
+            past_list = list(past_key_values)
+
+        logits, new_past = self._forward_hidden(
+            token_ids,
+            attention_mask=None,
+            past_key_values=past_list,
+            position_offset=position_offset,
+            return_past_key_values=True,
+        )
+        assert new_past is not None
+        return logits, new_past
 
     def parameter_summary(self) -> Dict[str, Any]:
         """Return an architecture and parameter-count summary.

@@ -125,11 +125,18 @@ class PositionalEmbedding(nn.Module):
     def reset_parameters(self) -> None:
         nn.init.normal_(self.weight, mean=0.0, std=0.02)
 
-    def forward(self, token_embeddings: Tensor) -> Tensor:
+    def forward(
+        self,
+        token_embeddings: Tensor,
+        *,
+        position_offset: int = 0,
+    ) -> Tensor:
         """Return positional embeddings aligned to ``token_embeddings``.
 
         Args:
             token_embeddings: Float tensor with shape ``[batch_size, seq_len, d_model]``.
+            position_offset: Index of the first position embedding to use (for KV-cache
+                decode steps after a prefix). Defaults to ``0``.
 
         Returns:
             Float tensor with shape ``[batch_size, seq_len, d_model]`` where the
@@ -143,6 +150,10 @@ class PositionalEmbedding(nn.Module):
                     tuple(token_embeddings.shape)
                 )
             )
+        if not isinstance(position_offset, int) or isinstance(position_offset, bool):
+            raise TypeError("position_offset must be an int.")
+        if position_offset < 0:
+            raise ValueError("position_offset must be non-negative.")
         _, seq_len, d_model = token_embeddings.shape
         if d_model != self.d_model:
             raise ValueError(
@@ -150,7 +161,15 @@ class PositionalEmbedding(nn.Module):
                     d_model, self.d_model
                 )
             )
-        _validate_positions(seq_len, self.max_seq_len, token_embeddings.device)
-        positions = torch.arange(seq_len, device=token_embeddings.device)
+        end = position_offset + seq_len
+        if end > self.max_seq_len:
+            raise ValueError(
+                "position_offset {} with seq_len {} exceeds max_seq_len {}.".format(
+                    position_offset, seq_len, self.max_seq_len
+                )
+            )
+        positions = torch.arange(
+            position_offset, end, device=token_embeddings.device
+        )
         position_embeddings = self.weight[positions]
         return position_embeddings.unsqueeze(0).expand(token_embeddings.shape[0], -1, -1)

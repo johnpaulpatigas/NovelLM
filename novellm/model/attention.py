@@ -21,7 +21,7 @@ training/objective concern; attention masking controls information flow.
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 from torch import Tensor, nn
@@ -42,6 +42,36 @@ def create_causal_mask(
     if not isinstance(seq_len, int) or seq_len < 1:
         raise ValueError("seq_len must be a positive integer.")
     mask = torch.tril(torch.ones((seq_len, seq_len), device=device, dtype=torch.bool))
+    mask = mask.unsqueeze(0).unsqueeze(0)
+    if dtype == torch.bool:
+        return mask
+    return mask.to(dtype=dtype)
+
+
+def create_decoder_causal_mask(
+    query_len: int,
+    key_len: int,
+    *,
+    device: Optional[torch.device] = None,
+    dtype: torch.dtype = torch.bool,
+) -> Tensor:
+    """Causal mask for decoder attention with optional cached keys.
+
+    Query index ``q`` at absolute position ``key_len - query_len + q`` may attend
+    to keys at indices ``0 .. key_len - query_len + q`` inclusive.
+    """
+    if query_len < 1 or key_len < 1:
+        raise ValueError("query_len and key_len must be positive integers.")
+    if query_len > key_len:
+        raise ValueError(
+            "query_len must not exceed key_len; got query_len={} key_len={}.".format(
+                query_len, key_len
+            )
+        )
+    query_index = torch.arange(query_len, device=device).view(query_len, 1)
+    key_index = torch.arange(key_len, device=device).view(1, key_len)
+    absolute_query = key_len - query_len + query_index
+    mask = key_index <= absolute_query
     mask = mask.unsqueeze(0).unsqueeze(0)
     if dtype == torch.bool:
         return mask
@@ -167,16 +197,9 @@ class CausalSelfAttention(nn.Module):
         key_len = k.shape[1]
 
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(d_k)
-        causal = create_causal_mask(query_len, device=scores.device, dtype=torch.bool)
-        if key_len != query_len:
-            # Self-attention in this project uses square masks. Keep the check
-            # explicit so accidental cross-attention shapes fail clearly.
-            raise ValueError(
-                "CausalSelfAttention expects q and k to have the same sequence "
-                "length for decoder-only self-attention; got {} and {}.".format(
-                    query_len, key_len
-                )
-            )
+        causal = create_decoder_causal_mask(
+            query_len, key_len, device=scores.device, dtype=torch.bool
+        )
         keep = causal.expand(batch_size, 1, query_len, key_len)
 
         extra = _normalize_attention_mask(
@@ -268,8 +291,9 @@ class MultiHeadCausalSelfAttention(nn.Module):
         x: Tensor,
         attention_mask: Optional[Tensor] = None,
         *,
+        past_key_value: Optional[Tuple[Tensor, Tensor]] = None,
         return_attention: bool = False,
-    ) -> Tuple[Tensor, Optional[Tensor]]:
+    ) -> Tuple[Tensor, Optional[Tensor], Optional[Tuple[Tensor, Tensor]]]:
         if not isinstance(x, Tensor):
             raise TypeError("x must be a torch.Tensor.")
         if x.ndim != 3 or x.shape[-1] != self.d_model:
@@ -289,9 +313,26 @@ class MultiHeadCausalSelfAttention(nn.Module):
         k = k.reshape(batch_size * self.n_heads, seq_len, self.head_dim)
         v = v.reshape(batch_size * self.n_heads, seq_len, self.head_dim)
 
+        if past_key_value is not None:
+            past_k, past_v = past_key_value
+            if past_k.shape != past_v.shape:
+                raise ValueError("past_key_value keys and values must share shape.")
+            if past_k.shape[0] != batch_size * self.n_heads:
+                raise ValueError(
+                    "past_key_value batch dimension must match batch_size * n_heads."
+                )
+            k = torch.cat([past_k, k], dim=1)
+            v = torch.cat([past_v, v], dim=1)
+
+        key_len = k.shape[1]
+
         expanded_mask = attention_mask
         if attention_mask is not None and isinstance(attention_mask, Tensor):
             if attention_mask.ndim == 2:
+                if attention_mask.shape[1] != key_len:
+                    raise ValueError(
+                        "2D attention_mask key length must match total key length."
+                    )
                 # [B, K] -> [B*H, K]
                 expanded_mask = attention_mask.repeat_interleave(self.n_heads, dim=0)
             elif attention_mask.ndim == 3:
@@ -314,5 +355,7 @@ class MultiHeadCausalSelfAttention(nn.Module):
         output = self.output_dropout(output)
 
         if return_attention and weights is not None:
-            weights = weights.view(batch_size, self.n_heads, seq_len, seq_len)
-        return output, weights
+            weights = weights.view(batch_size, self.n_heads, seq_len, key_len)
+
+        present = (k, v)
+        return output, weights, present

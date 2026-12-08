@@ -43,7 +43,7 @@ def test_blocks_accept_real_dataset_batch(prepared_dataset) -> None:
     block = TransformerBlock(config)
 
     x = token_embed(tensors["input_ids"]) + pos_embed(token_embed(tensors["input_ids"]))
-    out, weights = block(x, attention_mask=tensors["attention_mask"], return_attention=True)
+    out, weights, _ = block(x, attention_mask=tensors["attention_mask"], return_attention=True)
 
     assert out.shape == (batch.batch_size, batch.width, config.d_model)
     assert weights is not None
@@ -90,7 +90,7 @@ def test_dataset_batch_masks_are_distinct(prepared_dataset) -> None:
     )
     block = TransformerBlock(config)
     x = torch.randn(padded.batch_size, padded.width, 16)
-    out, _ = block(x, attention_mask=tensors["attention_mask"])
+    out, _, _ = block(x, attention_mask=tensors["attention_mask"])
     assert torch.isfinite(out).all()
 
 
@@ -109,7 +109,7 @@ def test_blocks_run_on_mps_when_available(prepared_dataset) -> None:
     )
     model = TransformerBlock(config).to("mps")
     x = torch.randn(batch.batch_size, batch.width, 16, device="mps")
-    out, _ = model(x, attention_mask=tensors["attention_mask"])
+    out, _, _ = model(x, attention_mask=tensors["attention_mask"])
     assert out.device.type == "mps"
     assert torch.isfinite(out).all()
 

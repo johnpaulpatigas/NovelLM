@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
+LayerKeyValue = Tuple[torch.Tensor, torch.Tensor]
+
 from novellm.generation.config import GenerationConfig
 from novellm.generation.sampling import (
     apply_no_repeat_ngram,
@@ -257,6 +259,56 @@ def load_model_for_generation(
     return model, payload
 
 
+def _window_extends_previous(previous: Sequence[int], current: Sequence[int]) -> bool:
+    return len(current) == len(previous) + 1 and list(current[:-1]) == list(previous)
+
+
+def _window_rotated_prefix(previous: Sequence[int], current: Sequence[int]) -> bool:
+    """True when the context window slid left and gained one new tail token."""
+    return (
+        len(previous) > 0
+        and len(current) == len(previous)
+        and list(current[:-1]) == list(previous[1:])
+    )
+
+
+def _logits_for_next_token(
+    model: NovelLM,
+    window: List[int],
+    *,
+    past_key_values: Optional[List[LayerKeyValue]],
+    last_window: Optional[List[int]],
+    input_buffer: torch.Tensor,
+    max_seq_len: int,
+) -> Tuple[torch.Tensor, List[LayerKeyValue], List[int]]:
+    """Return next-token logits and updated KV cache for ``window``."""
+    if past_key_values is not None and last_window is not None:
+        if _window_extends_previous(last_window, window):
+            token_id = window[-1]
+            position_offset = len(window) - 1
+            input_buffer[0, 0] = token_id
+            logits, past_key_values = model.forward_with_kv_cache(
+                input_buffer[:, :1],
+                past_key_values,
+                position_offset=position_offset,
+            )
+            return logits[0, -1, :], past_key_values, list(window)
+
+        if _window_rotated_prefix(last_window, window):
+            past_key_values = None
+
+    width = len(window)
+    row = input_buffer[0]
+    for index, token_id in enumerate(window):
+        row[index] = token_id
+    logits, past_key_values = model.forward_with_kv_cache(
+        input_buffer[:, :width],
+        None,
+        position_offset=0,
+    )
+    return logits[0, -1, :], past_key_values, list(window)
+
+
 def generate_text(
     model: NovelLM,
     tokenizer: Any,
@@ -310,16 +362,21 @@ def generate_text(
     input_buffer = torch.empty(
         (1, max_seq_len), dtype=torch.long, device=model_device
     )
+    past_key_values: Optional[List[LayerKeyValue]] = None
+    cached_window: Optional[List[int]] = None
     try:
         with torch.inference_mode():
             for _ in range(config.max_new_tokens):
                 window = context_ids[-max_seq_len:]
-                width = len(window)
-                row = input_buffer[0]
-                for index, token_id in enumerate(window):
-                    row[index] = token_id
-                logits = model(input_buffer[:, :width])
-                next_logits = logits[0, -1, :].clone()
+                next_logits, past_key_values, cached_window = _logits_for_next_token(
+                    model,
+                    window,
+                    past_key_values=past_key_values,
+                    last_window=cached_window,
+                    input_buffer=input_buffer,
+                    max_seq_len=max_seq_len,
+                )
+                next_logits = next_logits.clone()
 
                 apply_generation_sampling_masks(
                     next_logits,
