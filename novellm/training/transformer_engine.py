@@ -30,6 +30,13 @@ from novellm.dataset import (
     batch_count,
     dataset_batches,
 )
+from novellm.dataset.tensor_cache import (
+    SplitTensorCache,
+    TensorBatch,
+    build_split_tensor_cache,
+    iter_tensor_batches,
+)
+from novellm.training.mps_profile import apply_mps_runtime_optimizations
 from novellm.model import NovelLM, TransformerConfig, causal_language_model_loss
 from novellm.training.checkpoint import (
     CHECKPOINT_FORMAT,
@@ -168,6 +175,21 @@ class TransformerTrainingEngine:
         self.dataset = dataset
         self.device = select_device(config.device)
         self.model = model.to(self.device)
+        self._use_tensor_cache = self.device.type == "mps"
+        self._train_tensor_cache: Optional[SplitTensorCache] = None
+        self._validation_tensor_cache: Optional[SplitTensorCache] = None
+        if self._use_tensor_cache:
+            apply_mps_runtime_optimizations()
+            self._train_tensor_cache = build_split_tensor_cache(
+                dataset.train,
+                pad_token_id=dataset.pad_token_id,
+                context_length=dataset.config.context_length,
+            )
+            self._validation_tensor_cache = build_split_tensor_cache(
+                dataset.validation,
+                pad_token_id=dataset.pad_token_id,
+                context_length=dataset.config.context_length,
+            )
 
         self.micro_batches_per_epoch = batch_count(
             dataset.train.sequence_count, config.batch_size
@@ -240,7 +262,7 @@ class TransformerTrainingEngine:
                 json.dumps(record, sort_keys=True, allow_nan=False) + "\n"
             )
 
-    def _forward_loss(self, batch: TokenBatch) -> tuple[Tensor, int]:
+    def _forward_loss(self, batch: Union[TokenBatch, TensorBatch]) -> tuple[Tensor, int]:
         tensors = batch.to_torch(str(self.device))
         logits = self.model(
             tensors["input_ids"], attention_mask=tensors["attention_mask"]
@@ -345,14 +367,8 @@ class TransformerTrainingEngine:
         started_at = time.perf_counter()
         try:
             with torch.no_grad():
-                for batch in dataset_batches(
-                    self.dataset,
-                    "validation",
-                    batch_size=self.config.batch_size,
-                    seed=self.config.seed,
-                    epoch=0,
-                    shuffle=False,
-                ):
+                validation_batches = self._validation_batch_iterator()
+                for batch in validation_batches:
                     if limit is not None and evaluated_batches >= limit:
                         break
                     loss, count = self._forward_loss(batch)
@@ -375,6 +391,42 @@ class TransformerTrainingEngine:
             "duration_seconds": time.perf_counter() - started_at,
         }
 
+    def _validation_batch_iterator(self):
+        if self._validation_tensor_cache is not None:
+            return iter_tensor_batches(
+                self._validation_tensor_cache,
+                batch_size=self.config.batch_size,
+                seed=self.config.seed,
+                epoch=0,
+                shuffle=False,
+            )
+        return dataset_batches(
+            self.dataset,
+            "validation",
+            batch_size=self.config.batch_size,
+            seed=self.config.seed,
+            epoch=0,
+            shuffle=False,
+        )
+
+    def _train_batch_iterator(self, epoch: int):
+        if self._train_tensor_cache is not None:
+            return iter_tensor_batches(
+                self._train_tensor_cache,
+                batch_size=self.config.batch_size,
+                seed=self.config.seed,
+                epoch=epoch,
+                shuffle=True,
+            )
+        return dataset_batches(
+            self.dataset,
+            "train",
+            batch_size=self.config.batch_size,
+            seed=self.config.seed,
+            epoch=epoch,
+            shuffle=True,
+        )
+
     def train(
         self, *, max_updates: Optional[int] = None
     ) -> List[Dict[str, Any]]:
@@ -394,14 +446,7 @@ class TransformerTrainingEngine:
 
         while not self.finished:
             epoch = self.epoch
-            batches = dataset_batches(
-                self.dataset,
-                "train",
-                batch_size=self.config.batch_size,
-                seed=self.config.seed,
-                epoch=epoch,
-                shuffle=True,
-            )
+            batches = self._train_batch_iterator(epoch)
             skip = int(self.progress["batches_in_epoch"])
             if skip > self.micro_batches_per_epoch:
                 raise ValueError(
@@ -571,8 +616,11 @@ class TransformerTrainingEngine:
             training_config=self.config,
         )
 
-        scheduler_state = payload["scheduler_state"]
+        scheduler_state = dict(payload["scheduler_state"])
         progress = dict(payload["progress"])
+        saved_training = TransformerTrainingConfig.from_dict(
+            dict(payload["training_config"])
+        )
         if progress["epoch"] > self.config.epochs:
             raise ValueError("Checkpoint epoch is beyond the configured number of epochs.")
         if progress["batches_in_epoch"] > self.micro_batches_per_epoch:
@@ -587,6 +635,24 @@ class TransformerTrainingEngine:
             raise ValueError(
                 "Checkpoint optimizer progress exceeds the configured schedule."
             )
+        saved_total_steps = int(scheduler_state["total_steps"])
+        if self.total_optimizer_steps > saved_total_steps:
+            if self.config.epochs <= saved_training.epochs:
+                raise ValueError(
+                    "Cannot extend the LR schedule without increasing --epochs."
+                )
+            if progress["optimizer_updates"] != saved_total_steps:
+                raise ValueError(
+                    "LR schedule extension is only supported when resuming from the "
+                    "end of the saved cosine schedule "
+                    "(optimizer_updates must equal saved total_steps)."
+                )
+            if progress["epoch"] < saved_training.epochs:
+                raise ValueError(
+                    "LR schedule extension requires a checkpoint that finished all "
+                    "saved epochs."
+                )
+            scheduler_state["total_steps"] = self.total_optimizer_steps
         if progress["optimizer_updates"] != scheduler_state.get("last_epoch"):
             raise ValueError(
                 "Checkpoint optimizer progress and scheduler state disagree."

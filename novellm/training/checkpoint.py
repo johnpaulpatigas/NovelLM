@@ -460,11 +460,34 @@ def assert_checkpoint_compatible(
     )
     current = training_config.to_dict()
     for key in _SCHEDULE_KEYS:
-        if getattr(saved_config, key) != current.get(key):
-            raise ValueError(
-                "Checkpoint training setting {!r} does not match the current "
-                "configuration.".format(key)
+        saved_value = getattr(saved_config, key)
+        current_value = current.get(key)
+        if saved_value == current_value:
+            continue
+        if key == "epochs":
+            if not isinstance(current_value, int) or current_value < saved_value:
+                raise ValueError(
+                    "Cannot resume with fewer epochs ({}) than the checkpoint "
+                    "({}).".format(current_value, saved_value)
+                )
+            continue
+        if key in ("batch_size", "gradient_accumulation_steps"):
+            progress = payload.get("progress")
+            batches_in_epoch = (
+                int(progress["batches_in_epoch"])
+                if isinstance(progress, Mapping)
+                else None
             )
+            if batches_in_epoch == 0:
+                continue
+            raise ValueError(
+                "Cannot change {!r} mid-epoch; resume from a checkpoint with "
+                "batches_in_epoch == 0.".format(key)
+            )
+        raise ValueError(
+            "Checkpoint training setting {!r} does not match the current "
+            "configuration.".format(key)
+        )
 
 
 def checkpoint_metadata_summary(payload: Mapping[str, Any]) -> Dict[str, Any]:

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import codecs
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
 from novellm.generation.config import GenerationConfig
-from novellm.generation.sampling import make_generator, sample_next_token
+from novellm.generation.sampling import (
+    apply_no_repeat_ngram,
+    apply_repetition_penalty,
+    make_generator,
+    sample_next_token,
+)
 from novellm.model import NovelLM, TransformerConfig
 from novellm.tokenizer.base import TokenizerError
 from novellm.tokenizer.special_tokens import BOS_TOKEN, EOS_TOKEN, PAD_TOKEN, SEP_TOKEN
@@ -68,10 +74,69 @@ def _validate_model_and_tokenizer(model: NovelLM, tokenizer: Any) -> None:
         )
 
 
+def _trailing_byte_prefix(tokenizer: Any, token_ids: Sequence[int]) -> bytes:
+    """Return trailing byte-merge payload still buffered at end of ``token_ids``."""
+    id_to_token = getattr(tokenizer, "id_to_token", None)
+    if id_to_token is None:
+        return b""
+    chunks: List[bytes] = []
+    for token_id in reversed(token_ids):
+        if token_id not in id_to_token:
+            break
+        token = id_to_token[token_id]
+        if not isinstance(token, bytes):
+            break
+        chunks.append(token)
+    if not chunks:
+        return b""
+    return b"".join(reversed(chunks))
+
+
+def _utf8_continuation_ok(prefix: bytes, piece: bytes) -> bool:
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    try:
+        decoder.decode(prefix + piece, final=False)
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def apply_utf8_byte_continuation_mask(
+    next_logits: torch.Tensor,
+    tokenizer: Any,
+    token_ids: Sequence[int],
+) -> bool:
+    """Mask byte tokens that would corrupt the trailing UTF-8 buffer.
+
+    Returns ``True`` when byte-level masking was applied (tokenizer has merge
+  bytes in ``id_to_token``).
+    """
+    id_to_token = getattr(tokenizer, "id_to_token", None)
+    if id_to_token is None:
+        return False
+    if not any(isinstance(token, bytes) for token in id_to_token.values()):
+        return False
+
+    prefix = _trailing_byte_prefix(tokenizer, token_ids)
+    for token_id, token in id_to_token.items():
+        if token_id < 0 or token_id >= next_logits.numel():
+            continue
+        if not isinstance(token, bytes):
+            continue
+        if not _utf8_continuation_ok(prefix, token):
+            next_logits[token_id] = float("-inf")
+    return True
+
+
 def apply_generation_sampling_masks(
     next_logits: torch.Tensor,
     model: NovelLM,
     tokenizer: Any,
+    *,
+    eos_id: Optional[int] = None,
+    generated_token_count: int = 0,
+    min_new_tokens: int = 0,
+    stop_on_eos: bool = True,
 ) -> None:
     """Mask logits so PAD and BOS cannot be sampled during generation."""
     pad_id = _special_token_id(tokenizer, PAD_TOKEN)
@@ -82,6 +147,14 @@ def apply_generation_sampling_masks(
         next_logits[pad_id] = float("-inf")
     if bos_id is not None and 0 <= bos_id < next_logits.numel():
         next_logits[bos_id] = float("-inf")
+
+    if (
+        stop_on_eos
+        and eos_id is not None
+        and generated_token_count < min_new_tokens
+        and 0 <= eos_id < next_logits.numel()
+    ):
+        next_logits[eos_id] = float("-inf")
 
 
 def decode_generated_tokens(tokenizer: Any, token_ids: List[int]) -> str:
@@ -234,22 +307,49 @@ def generate_text(
 
     was_training = model.training
     model.eval()
+    input_buffer = torch.empty(
+        (1, max_seq_len), dtype=torch.long, device=model_device
+    )
     try:
-        with torch.no_grad():
+        with torch.inference_mode():
             for _ in range(config.max_new_tokens):
                 window = context_ids[-max_seq_len:]
-                input_tensor = torch.tensor(
-                    [window], dtype=torch.long, device=model_device
-                )
-                logits = model(input_tensor)
+                width = len(window)
+                row = input_buffer[0]
+                for index, token_id in enumerate(window):
+                    row[index] = token_id
+                logits = model(input_buffer[:, :width])
                 next_logits = logits[0, -1, :].clone()
 
-                apply_generation_sampling_masks(next_logits, model, tokenizer)
+                apply_generation_sampling_masks(
+                    next_logits,
+                    model,
+                    tokenizer,
+                    eos_id=eos_id,
+                    generated_token_count=len(generated_ids),
+                    min_new_tokens=config.min_new_tokens,
+                    stop_on_eos=config.stop_on_eos,
+                )
+                if config.mask_invalid_utf8_bytes:
+                    apply_utf8_byte_continuation_mask(
+                        next_logits, tokenizer, window
+                    )
+                apply_repetition_penalty(
+                    next_logits,
+                    window,
+                    penalty=config.repetition_penalty,
+                )
+                apply_no_repeat_ngram(
+                    next_logits,
+                    window,
+                    ngram_size=config.no_repeat_ngram_size,
+                )
 
                 next_id = sample_next_token(
                     next_logits,
                     temperature=config.temperature,
                     top_k=config.top_k,
+                    top_p=config.top_p,
                     greedy=config.greedy,
                     generator=generator,
                 )

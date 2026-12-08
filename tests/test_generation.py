@@ -13,12 +13,16 @@ from novellm.generation import (
     GENERATED_PARAGRAPH_BREAK,
     GenerationConfig,
     apply_generation_sampling_masks,
+    apply_no_repeat_ngram,
+    apply_repetition_penalty,
     decode_generated_tokens,
     generate_text,
     load_model_for_generation,
     make_generator,
     sample_next_token,
 )
+from novellm.generation.generator import apply_utf8_byte_continuation_mask
+from novellm.generation.literary_benchmark import benchmark_literary_generation
 from novellm.model import NovelLM, TransformerConfig
 from novellm.tokenizer import ByteTokenizer, save_tokenizer
 from novellm.tokenizer.special_tokens import (
@@ -121,9 +125,16 @@ def test_generation_config_validation() -> None:
         {"temperature": float("nan")},
         {"temperature": float("inf")},
         {"top_k": -1},
+        {"top_p": 0.0},
+        {"top_p": 1.1},
+        {"repetition_penalty": 0.9},
         {"seed": -1},
         {"greedy": "yes"},
         {"stop_on_eos": 1},
+        {"min_new_tokens": -1},
+        {"no_repeat_ngram_size": -1},
+        {"max_new_tokens": 5, "min_new_tokens": 6},
+        {"mask_invalid_utf8_bytes": 1},
     ):
         with pytest.raises((ValueError, TypeError)):
             GenerationConfig(**kwargs)
@@ -146,6 +157,65 @@ def test_sampling_greedy_temperature_topk_and_nonfinite() -> None:
         sample_next_token(torch.tensor([1.0, float("inf"), 2.0]))
     with pytest.raises(ValueError):
         sample_next_token(torch.tensor([float("-inf"), float("-inf")]))
+
+    # Top-p must keep at least one token.
+    logits_wide = torch.tensor([3.0, 2.0, 1.0, 0.0])
+    assert sample_next_token(logits_wide, temperature=1.0, top_p=0.5, greedy=True) == 0
+
+
+def test_repetition_penalty_reduces_repeated_token() -> None:
+    logits = torch.tensor([10.0, 8.0, 1.0, 1.0])
+    assert sample_next_token(logits, greedy=True) == 0
+    apply_repetition_penalty(logits, [0], penalty=4.0)
+    assert sample_next_token(logits, greedy=True) == 1
+
+
+def test_no_repeat_ngram_blocks_repeated_bigram() -> None:
+    logits = torch.tensor([1.0, 10.0, 8.0])
+    apply_no_repeat_ngram(logits, [2, 1, 2], ngram_size=2)
+    assert sample_next_token(logits, greedy=True) == 2
+
+
+def test_min_new_tokens_prevents_immediate_eos() -> None:
+    model = _small_model()
+    tokenizer = ByteTokenizer()
+    eos_id = tokenizer.special_tokens.id_for_token(EOS_TOKEN)
+
+    orig_forward = model.forward
+
+    def _eos_forward(input_ids: torch.Tensor) -> torch.Tensor:
+        logits = orig_forward(input_ids)
+        logits[..., eos_id] = 100.0
+        return logits
+
+    model.forward = _eos_forward  # type: ignore[method-assign]
+
+    res = generate_text(
+        model,
+        tokenizer,
+        "Hi",
+        GenerationConfig(
+            max_new_tokens=10,
+            greedy=True,
+            stop_on_eos=True,
+            min_new_tokens=3,
+        ),
+    )
+    assert res.generated_token_count >= 3
+    assert res.stopped_on_eos is False or res.generated_token_count >= 3
+
+
+def test_utf8_byte_continuation_mask_blocks_invalid_singleton() -> None:
+    model = _small_model()
+    tokenizer = ByteTokenizer()
+    vocab_size = model.config.vocab_size
+    logits = torch.zeros(vocab_size, dtype=torch.float32)
+    invalid_byte = 0xFF
+    logits[invalid_byte] = 100.0
+    logits[65] = 50.0
+    masked = logits.clone()
+    assert apply_utf8_byte_continuation_mask(masked, tokenizer, [])
+    assert sample_next_token(masked, greedy=True) == 65
 
 
 def test_seed_reproducibility_and_global_rng_isolation() -> None:
@@ -462,3 +532,52 @@ def test_cli_transformer_generate_and_output_file(tmp_path: Path) -> None:
     assert out_path.exists()
     content = out_path.read_text(encoding="utf-8")
     assert content.startswith("The rain")
+    assert "# generated" in proc.stderr
+
+
+def test_cli_transformer_generate_literary_sampling_flag(tmp_path: Path) -> None:
+    model = _small_model(vocab_size=260)
+    tok_path = tmp_path / "tokenizer.json"
+    ckpt_path = _write_synthetic_checkpoint(tmp_path / "ckpt.pt", model, tok_path)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "novellm",
+            "transformer",
+            "generate",
+            "--checkpoint",
+            str(ckpt_path),
+            "--tokenizer",
+            str(tok_path),
+            "--prompt",
+            "Hi",
+            "--max-new-tokens",
+            "3",
+            "--literary-sampling",
+            "--quiet",
+            "--device",
+            "cpu",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.startswith("Hi")
+
+
+def test_literary_generation_benchmark_runs_fixed_prompts() -> None:
+    model = _small_model()
+    tokenizer = ByteTokenizer()
+    report = benchmark_literary_generation(
+        model,
+        tokenizer,
+        GenerationConfig(max_new_tokens=4, greedy=True),
+    )
+    assert len(report.samples) >= 5
+    assert report.summary["prompt_count"] == float(len(report.samples))
+    assert all(
+        sample.result.generated_token_count <= 4 for sample in report.samples
+    )

@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import math
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -53,20 +55,30 @@ from novellm.training.engine import (
 )
 from novellm.generation import (
     GenerationConfig,
+    GenerationResult,
     generate_text,
     load_model_for_generation,
 )
+from novellm.generation.literary_benchmark import benchmark_literary_generation
 from novellm.training.checkpoint import (
     checkpoint_metadata_summary,
     metadata_json,
     read_transformer_checkpoint,
 )
 from novellm.training.transformer_config import TransformerTrainingConfig
+from novellm.training.mps_profile import (
+    apply_mps_runtime_optimizations,
+    mps_available,
+    mps_training_profile,
+)
+from novellm.model import TransformerConfig
 from novellm.training.transformer_engine import (
     build_transformer_engine,
     load_transformer_engine,
+    safe_perplexity,
     transformer_model_config,
 )
+from scripts.environment import select_device
 from novellm.tokenizer.benchmark import run_long_input_benchmarks
 from novellm.tokenizer.heldout import (
     load_books_for_heldout,
@@ -352,6 +364,58 @@ def _add_transformer_training_arguments(parser: argparse.ArgumentParser) -> None
     )
 
 
+def _add_mps_training_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--mps-optimize",
+        action="store_true",
+        help="On Apple MPS, probe GPU memory and use a larger micro-batch "
+        "(same effective batch by default).",
+    )
+    parser.add_argument(
+        "--effective-batch-size",
+        type=int,
+        default=112,
+        help="Target windows per optimizer update when --mps-optimize is set.",
+    )
+
+
+def _apply_mps_optimize_args(
+    args: argparse.Namespace,
+    dataset: object,
+    *,
+    checkpoint_path: Path | None = None,
+) -> None:
+    requested = args.device if getattr(args, "device", None) is not None else "auto"
+    if getattr(args, "mps_optimize", False):
+        if not mps_available():
+            raise SystemExit("--mps-optimize requires PyTorch MPS.")
+        if checkpoint_path is not None:
+            payload = read_transformer_checkpoint(checkpoint_path)
+            model_config = TransformerConfig(**dict(payload["model_config"]))
+        else:
+            model_config = _transformer_model_config_from_args(args, dataset)
+        profile = mps_training_profile(
+            dataset,
+            model_config,
+            effective_batch_target=args.effective_batch_size,
+        )
+        args.batch_size = profile["batch_size"]
+        args.gradient_accumulation_steps = profile["gradient_accumulation_steps"]
+        print(
+            "MPS optimize: micro-batch={}, accumulation={}, effective={}, "
+            "~{} micro-batches/epoch (probed max {}).".format(
+                profile["batch_size"],
+                profile["gradient_accumulation_steps"],
+                profile["effective_batch_size"],
+                profile["micro_batches_per_epoch"],
+                profile["probed_max_micro_batch"],
+            ),
+            file=sys.stderr,
+        )
+    elif select_device(requested).type == "mps":
+        apply_mps_runtime_optimizations()
+
+
 def _add_transformer_model_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--d-model", type=int, default=None)
     parser.add_argument("--n-heads", type=int, default=None)
@@ -496,18 +560,34 @@ def _print_transformer_run_summary(engine, records: list) -> None:
 def _run_transformer_training(args: argparse.Namespace, *, resume: bool) -> None:
     dataset = _load_transformer_dataset(args)
     if resume:
+        _apply_mps_optimize_args(args, dataset, checkpoint_path=args.checkpoint)
         overrides = {}
         if args.checkpoint_dir is not None:
             overrides["checkpoint_dir"] = args.checkpoint_dir
         if args.log_path is not None:
             overrides["log_path"] = args.log_path
+        if getattr(args, "epochs", None) is not None:
+            overrides["epochs"] = args.epochs
+        if getattr(args, "mps_optimize", False):
+            overrides["batch_size"] = args.batch_size
+            overrides["gradient_accumulation_steps"] = args.gradient_accumulation_steps
         engine = load_transformer_engine(
             args.checkpoint,
             dataset,
             device=args.device,
             config_overrides=overrides,
         )
+        if engine.finished:
+            payload = read_transformer_checkpoint(args.checkpoint)
+            saved_epochs = int(payload["training_config"]["epochs"])
+            raise SystemExit(
+                "Checkpoint already completed {} epochs. Pass a larger --epochs "
+                "value to continue (for example --epochs {}).".format(
+                    saved_epochs, saved_epochs + 10
+                )
+            )
     else:
+        _apply_mps_optimize_args(args, dataset)
         config = _transformer_training_config_from_args(args)
         model_config = _transformer_model_config_from_args(args, dataset)
         engine = build_transformer_engine(dataset, config, model_config=model_config)
@@ -537,8 +617,41 @@ def _run_transformer_evaluate(args: argparse.Namespace) -> None:
     print("Validation duration seconds: {:.6f}".format(result["duration_seconds"]))
 
 
+def _run_transformer_probe_mps(args: argparse.Namespace) -> None:
+    dataset = _load_transformer_dataset(args)
+    if not mps_available():
+        raise SystemExit("MPS is not available in this PyTorch runtime.")
+    if args.checkpoint is not None:
+        payload = read_transformer_checkpoint(args.checkpoint.expanduser())
+        model_config = TransformerConfig(**dict(payload["model_config"]))
+    else:
+        model_config = _transformer_model_config_from_args(args, dataset)
+    profile = mps_training_profile(
+        dataset,
+        model_config,
+        effective_batch_target=args.effective_batch_size,
+    )
+    train_command = (
+        "python -m novellm transformer train --dataset-dir {dataset} "
+        "--tokenizer {tokenizer} --device mps --mps-optimize "
+        "--effective-batch-size {effective}"
+    ).format(
+        dataset=Path(args.dataset_dir).expanduser(),
+        tokenizer=Path(args.tokenizer).expanduser(),
+        effective=args.effective_batch_size,
+    )
+    print(
+        json.dumps(
+            {"profile": profile, "example_train_command": train_command},
+            indent=2,
+            sort_keys=True,
+        )
+    )
+
+
 def _run_transformer_inspect_config(args: argparse.Namespace) -> None:
     dataset = _load_transformer_dataset(args)
+    _apply_mps_optimize_args(args, dataset)
     config = _transformer_training_config_from_args(args)
     model_config = _transformer_model_config_from_args(args, dataset)
     micro_batches = batch_count(dataset.train.sequence_count, config.batch_size)
@@ -575,6 +688,111 @@ def _run_transformer_inspect_checkpoint(args: argparse.Namespace) -> None:
     print(metadata_json(payload))
 
 
+def _apply_literary_sampling_flag(args: argparse.Namespace) -> None:
+    """Apply M3.6 literary sampling defaults when ``--literary-sampling`` is set."""
+    if not getattr(args, "literary_sampling", False):
+        return
+    args.top_p = 0.92
+    args.repetition_penalty = 1.12
+    if args.top_k == 0:
+        args.top_k = 40
+    if getattr(args, "no_repeat_ngram_size", 0) == 0:
+        args.no_repeat_ngram_size = 3
+    if getattr(args, "min_new_tokens", 0) == 0:
+        args.min_new_tokens = min(8, getattr(args, "max_new_tokens", 8))
+
+
+def _generation_config_from_args(args: argparse.Namespace) -> GenerationConfig:
+    _apply_literary_sampling_flag(args)
+    return GenerationConfig(
+        max_new_tokens=args.max_new_tokens,
+        temperature=args.temperature,
+        top_k=args.top_k,
+        top_p=args.top_p,
+        repetition_penalty=args.repetition_penalty,
+        seed=args.seed,
+        greedy=args.greedy,
+        stop_on_eos=not args.no_stop_on_eos,
+        min_new_tokens=args.min_new_tokens,
+        no_repeat_ngram_size=args.no_repeat_ngram_size,
+        mask_invalid_utf8_bytes=not args.no_utf8_byte_mask,
+    )
+
+
+def _checkpoint_finished_training(payload: dict) -> bool:
+    progress = payload.get("progress")
+    training = payload.get("training_config")
+    if not isinstance(progress, dict) or not isinstance(training, dict):
+        return False
+    epoch = progress.get("epoch")
+    configured = training.get("epochs")
+    batches = progress.get("batches_in_epoch")
+    if not isinstance(epoch, int) or not isinstance(configured, int):
+        return False
+    if batches not in (0, None):
+        return False
+    return epoch >= configured
+
+
+def _stderr_generation_summary(
+    payload: dict,
+    result: GenerationResult,
+    config: GenerationConfig,
+    *,
+    quiet: bool,
+) -> None:
+    """Print checkpoint and run metadata to stderr (stdout stays plain text)."""
+    if quiet:
+        return
+    progress = payload.get("progress")
+    if isinstance(progress, dict):
+        best_val = progress.get("best_validation_loss")
+        if isinstance(best_val, (int, float)) and math.isfinite(float(best_val)):
+            val = float(best_val)
+            ppl = safe_perplexity(val)
+            print(
+                "# checkpoint best validation loss {:.4f} (perplexity {:.1f})".format(
+                    val, ppl
+                ),
+                file=sys.stderr,
+            )
+            if val > 4.5:
+                if config.top_p >= 1.0 and config.repetition_penalty <= 1.0:
+                    print(
+                        "# hint: val loss above ~4.5 usually means incoherent prose; "
+                        "train longer and/or pass --literary-sampling "
+                        "(or --literary-sampling / --top-p 0.92 --repetition-penalty 1.12 "
+                        "--top-k 40 --no-repeat-ngram-size 3 --min-new-tokens 8)",
+                        file=sys.stderr,
+                    )
+                elif _checkpoint_finished_training(payload):
+                    print(
+                        "# hint: validation loss {:.2f} is still high and this run "
+                        "finished all configured epochs; extend training, e.g.\n"
+                        "#   python -m novellm transformer resume --checkpoint <best.pt> "
+                        "--dataset-dir <dataset> --tokenizer <tokenizer.json> "
+                        "--epochs 20 --device mps".format(val),
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        "# hint: validation loss {:.2f} is still high; expect weak "
+                        "continuations until training pushes val loss toward ~3–4".format(
+                            val
+                        ),
+                        file=sys.stderr,
+                    )
+    print(
+        "# generated {} tokens, stopped_on_eos={}, prompt_truncated={}, device={}".format(
+            result.generated_token_count,
+            result.stopped_on_eos,
+            result.prompt_truncated,
+            result.device,
+        ),
+        file=sys.stderr,
+    )
+
+
 def _run_transformer_generate(args: argparse.Namespace) -> None:
     if args.prompt is not None:
         prompt = args.prompt
@@ -582,32 +800,57 @@ def _run_transformer_generate(args: argparse.Namespace) -> None:
         prompt = Path(args.prompt_file).read_text(encoding="utf-8")
 
     tokenizer = load_tokenizer(args.tokenizer)
-    model, _ = load_model_for_generation(
+    model, payload = load_model_for_generation(
         args.checkpoint,
         tokenizer=tokenizer,
         tokenizer_path=args.tokenizer,
         device=args.device,
     )
-    config = GenerationConfig(
-        max_new_tokens=args.max_new_tokens,
-        temperature=args.temperature,
-        top_k=args.top_k,
-        seed=args.seed,
-        greedy=args.greedy,
-        stop_on_eos=not args.no_stop_on_eos,
-    )
+    config = _generation_config_from_args(args)
     result = generate_text(model, tokenizer, prompt, config)
+    _stderr_generation_summary(payload, result, config, quiet=args.quiet)
+    displayed_text = (
+        result.generated_text if args.continuation_only else result.text
+    )
     if args.output is not None:
         output_path = Path(args.output)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(result.text, encoding="utf-8")
+        output_path.write_text(displayed_text, encoding="utf-8")
         print(
             "Saved {} generated tokens to {} (device={}).".format(
                 result.generated_token_count, output_path, result.device
             )
         )
     else:
-        print(result.text)
+        print(displayed_text)
+
+
+def _run_transformer_benchmark_generation(args: argparse.Namespace) -> None:
+    tokenizer = load_tokenizer(args.tokenizer)
+    model, payload = load_model_for_generation(
+        args.checkpoint,
+        tokenizer=tokenizer,
+        tokenizer_path=args.tokenizer,
+        device=args.device,
+    )
+    config = _generation_config_from_args(args)
+    report = benchmark_literary_generation(model, tokenizer, config)
+    payload_meta = {
+        "checkpoint": str(Path(args.checkpoint).resolve()),
+        "best_validation_loss": payload.get("progress", {}).get(
+            "best_validation_loss"
+        ),
+        "epoch": payload.get("progress", {}).get("epoch"),
+    }
+    output = {"checkpoint_metadata": payload_meta, **report.to_dict()}
+    text = json.dumps(output, indent=2, sort_keys=True)
+    if args.output is not None:
+        output_path = Path(args.output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(text, encoding="utf-8")
+        print("Wrote literary benchmark report to {}.".format(output_path))
+    else:
+        print(text)
 
 
 def _print_dataset_validation(report: dict) -> None:
@@ -941,17 +1184,26 @@ def main() -> int:
     )
     _add_transformer_dataset_arguments(transformer_train_parser)
     _add_transformer_training_arguments(transformer_train_parser)
+    _add_mps_training_arguments(transformer_train_parser)
     _add_transformer_model_arguments(transformer_train_parser)
 
     transformer_resume_parser = transformer_subparsers.add_parser(
         "resume", help="Resume Transformer training from a validated checkpoint."
     )
     _add_transformer_dataset_arguments(transformer_resume_parser)
+    _add_mps_training_arguments(transformer_resume_parser)
     transformer_resume_parser.add_argument("--checkpoint", type=Path, required=True)
     transformer_resume_parser.add_argument(
         "--device", choices=("auto", "cpu", "mps"), default=None
     )
     transformer_resume_parser.add_argument("--max-updates", type=int, default=None)
+    transformer_resume_parser.add_argument(
+        "--epochs",
+        type=int,
+        default=None,
+        help="Total epoch count for this run; must exceed the checkpoint when "
+        "continuing after a finished run.",
+    )
     _add_transformer_output_arguments(transformer_resume_parser)
 
     transformer_evaluate_parser = transformer_subparsers.add_parser(
@@ -972,7 +1224,27 @@ def main() -> int:
     )
     _add_transformer_dataset_arguments(transformer_inspect_config_parser)
     _add_transformer_training_arguments(transformer_inspect_config_parser)
+    _add_mps_training_arguments(transformer_inspect_config_parser)
     _add_transformer_model_arguments(transformer_inspect_config_parser)
+
+    transformer_probe_mps_parser = transformer_subparsers.add_parser(
+        "probe-mps",
+        help="Probe Apple MPS and print recommended training batch settings.",
+    )
+    _add_transformer_dataset_arguments(transformer_probe_mps_parser)
+    transformer_probe_mps_parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Optional checkpoint; model shape is taken from it when set.",
+    )
+    _add_transformer_model_arguments(transformer_probe_mps_parser)
+    transformer_probe_mps_parser.add_argument(
+        "--effective-batch-size",
+        type=int,
+        default=112,
+        help="Target windows per optimizer update.",
+    )
 
     transformer_inspect_checkpoint_parser = transformer_subparsers.add_parser(
         "inspect-checkpoint",
@@ -1004,6 +1276,18 @@ def main() -> int:
         "--temperature", type=float, default=1.0
     )
     transformer_generate_parser.add_argument("--top-k", type=int, default=0)
+    transformer_generate_parser.add_argument(
+        "--top-p",
+        type=float,
+        default=1.0,
+        help="Nucleus sampling cutoff in (0, 1]; 1.0 disables top-p.",
+    )
+    transformer_generate_parser.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=1.0,
+        help="Penalize tokens already in context; 1.0 disables.",
+    )
     transformer_generate_parser.add_argument("--seed", type=int, default=None)
     transformer_generate_parser.add_argument(
         "--greedy", action="store_true", default=False
@@ -1016,6 +1300,99 @@ def main() -> int:
     )
     transformer_generate_parser.add_argument(
         "--output", type=Path, default=None
+    )
+    transformer_generate_parser.add_argument(
+        "--continuation-only",
+        action="store_true",
+        default=False,
+        help="Print or save only the generated continuation, not the prompt.",
+    )
+    transformer_generate_parser.add_argument(
+        "--quiet",
+        action="store_true",
+        default=False,
+        help="Do not print checkpoint and generation metadata on stderr.",
+    )
+    transformer_generate_parser.add_argument(
+        "--literary-sampling",
+        action="store_true",
+        default=False,
+        help=(
+            "Literary defaults: top-k 40 (if unset), top-p 0.92, repetition-penalty "
+            "1.12, no-repeat 3-gram (if unset), min 8 new tokens before EOS (if unset)."
+        ),
+    )
+    transformer_generate_parser.add_argument(
+        "--min-new-tokens",
+        type=int,
+        default=0,
+        help="Do not stop on EOS until at least this many tokens are generated.",
+    )
+    transformer_generate_parser.add_argument(
+        "--no-repeat-ngram-size",
+        type=int,
+        default=0,
+        help="Ban repeating n-grams of this size; 0 disables.",
+    )
+    transformer_generate_parser.add_argument(
+        "--no-utf8-byte-mask",
+        action="store_true",
+        default=False,
+        help="Disable masking of byte tokens that would produce invalid UTF-8.",
+    )
+
+    transformer_benchmark_parser = transformer_subparsers.add_parser(
+        "benchmark-generation",
+        help="Run fixed literary prompts and report generation quality metrics.",
+    )
+    transformer_benchmark_parser.add_argument(
+        "--checkpoint", type=Path, required=True
+    )
+    transformer_benchmark_parser.add_argument(
+        "--tokenizer", type=Path, required=True
+    )
+    transformer_benchmark_parser.add_argument(
+        "--max-new-tokens", type=int, default=128
+    )
+    transformer_benchmark_parser.add_argument(
+        "--temperature", type=float, default=0.8
+    )
+    transformer_benchmark_parser.add_argument("--top-k", type=int, default=40)
+    transformer_benchmark_parser.add_argument(
+        "--top-p", type=float, default=0.92
+    )
+    transformer_benchmark_parser.add_argument(
+        "--repetition-penalty", type=float, default=1.12
+    )
+    transformer_benchmark_parser.add_argument("--seed", type=int, default=42)
+    transformer_benchmark_parser.add_argument(
+        "--greedy", action="store_true", default=False
+    )
+    transformer_benchmark_parser.add_argument(
+        "--no-stop-on-eos", action="store_true", default=False
+    )
+    transformer_benchmark_parser.add_argument(
+        "--device", choices=("auto", "cpu", "mps"), default="auto"
+    )
+    transformer_benchmark_parser.add_argument(
+        "--output", type=Path, default=None
+    )
+    transformer_benchmark_parser.add_argument(
+        "--literary-sampling",
+        action="store_true",
+        default=False,
+        help="Same literary sampling defaults as transformer generate.",
+    )
+    transformer_benchmark_parser.add_argument(
+        "--min-new-tokens", type=int, default=8
+    )
+    transformer_benchmark_parser.add_argument(
+        "--no-repeat-ngram-size", type=int, default=3
+    )
+    transformer_benchmark_parser.add_argument(
+        "--no-utf8-byte-mask",
+        action="store_true",
+        default=False,
     )
 
     args = parser.parse_args()
@@ -1083,10 +1460,14 @@ def main() -> int:
                 _run_transformer_evaluate(args)
             elif args.transformer_command == "inspect-config":
                 _run_transformer_inspect_config(args)
+            elif args.transformer_command == "probe-mps":
+                _run_transformer_probe_mps(args)
             elif args.transformer_command == "inspect-checkpoint":
                 _run_transformer_inspect_checkpoint(args)
             elif args.transformer_command == "generate":
                 _run_transformer_generate(args)
+            elif args.transformer_command == "benchmark-generation":
+                _run_transformer_benchmark_generation(args)
         if args.command == "prepare-dataset":
             corpus_root = _corpus_directory(args)
             tokenizer_path = _dataset_tokenizer_path(args, corpus_root)

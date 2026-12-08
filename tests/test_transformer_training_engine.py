@@ -342,6 +342,70 @@ def test_resume_mid_epoch_matches_uninterrupted_run(tmp_path: Path) -> None:
         assert torch.allclose(tensor, expected_state[name], atol=1e-8, rtol=0.0), name
 
 
+def test_resume_after_completed_epochs_extends_lr_schedule(tmp_path: Path) -> None:
+    dataset = make_tiny_dataset(train_sequences=9)
+    config = make_tiny_training_config(
+        tmp_path,
+        epochs=1,
+        batch_size=2,
+        gradient_accumulation_steps=2,
+        warmup_steps=1,
+        logging_interval=100,
+    )
+    model_config = make_tiny_model_config(dataset)
+    engine = build_transformer_engine(dataset, config, model_config=model_config)
+    engine.train()
+    assert engine.finished
+    checkpoint = Path(config.checkpoint_dir) / "latest.pt"
+    payload = read_transformer_checkpoint(checkpoint)
+    saved_steps = int(payload["scheduler_state"]["total_steps"])
+
+    extended = load_transformer_engine(
+        checkpoint,
+        dataset,
+        device="cpu",
+        config_overrides={"epochs": 2},
+    )
+    assert extended.scheduler.total_steps == saved_steps * 2
+    assert extended.total_optimizer_steps == saved_steps * 2
+    assert not extended.finished
+    extended.train()
+    assert extended.epoch == 2
+    assert extended.optimizer_updates == saved_steps * 2
+
+
+def test_resume_allows_batch_size_change_at_epoch_boundary(tmp_path: Path) -> None:
+    dataset = make_tiny_dataset(train_sequences=9)
+    config = make_tiny_training_config(
+        tmp_path,
+        epochs=1,
+        batch_size=2,
+        gradient_accumulation_steps=2,
+        warmup_steps=0,
+        logging_interval=100,
+    )
+    engine = build_transformer_engine(
+        dataset, config, model_config=make_tiny_model_config(dataset)
+    )
+    engine.train()
+    checkpoint = Path(config.checkpoint_dir) / "latest.pt"
+    payload = read_transformer_checkpoint(checkpoint)
+    assert payload["progress"]["batches_in_epoch"] == 0
+
+    resumed = load_transformer_engine(
+        checkpoint,
+        dataset,
+        device="cpu",
+        config_overrides={
+            "epochs": 2,
+            "batch_size": 3,
+            "gradient_accumulation_steps": 1,
+        },
+    )
+    assert resumed.config.batch_size == 3
+    assert resumed.config.gradient_accumulation_steps == 1
+
+
 def test_checkpoint_rejects_incompatible_model_data_and_config(tmp_path: Path) -> None:
     dataset = make_tiny_dataset()
     config = make_tiny_training_config(

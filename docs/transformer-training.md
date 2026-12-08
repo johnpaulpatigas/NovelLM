@@ -28,6 +28,19 @@ M3.4 adds a reusable, reproducible training and validation engine for `NovelLM` 
   - `novellm transformer evaluate`
   - `novellm transformer inspect-config`
   - `novellm transformer inspect-checkpoint`
+  - `novellm transformer probe-mps`
+- **Apple Silicon throughput** (`novellm/training/mps_profile.py`, `novellm/dataset/tensor_cache.py`):
+  - On MPS, the engine pre-materializes padded CPU tensor caches and avoids per-step tuple collation.
+  - `--mps-optimize` probes GPU memory, picks a larger micro-batch, and adjusts gradient accumulation to preserve the target effective batch size (default **112** windows per optimizer update).
+  - Resume may change `batch_size` / `gradient_accumulation_steps` only when `batches_in_epoch == 0` (epoch boundary).
+
+### Continuing after a finished run
+
+When validation loss is still decreasing at the end of the configured epoch count,
+resume from `latest.pt` or `best.pt` with a **larger** `--epochs`. The engine
+extends the cosine schedule to the new total optimizer-step count and continues
+from the end of the previous schedule (learning rate may rise slightly from the
+previous floor). All other schedule hyperparameters must match the checkpoint.
 
 ## Padding and Tied-Weight Policy
 
